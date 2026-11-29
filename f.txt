@@ -1,6 +1,6 @@
--- Dynamic FishingPanel Memory Tracker (Fresh Closure Scan + Live Telemetry)
+-- FishingPanel Position Freeze (Locks Fish & Needle at 0.5 Center) + 1x Auto-Cast
 -- Target: Players.<User>.PlayerScripts.SproutClient.FishingPanel
--- Zero Memory Tampering (Server-Valid Fish ID) + 1x Auto-Cast
+-- Membiarkan game menghitung inside & progress secara alami (ID Ikan Valid & Bisa Dijual)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -15,14 +15,9 @@ local Camera = workspace.CurrentCamera
 
 local isEnabled = true
 local autoCastOnEnd = true
-local isHolding = false
 local wasReeling = false
 local tapScheduled = false
-
-local lastNeedlePos = nil
-local holdIncreasesValue = true
-local wrongDirCount = 0
-local debugStatus = "Mencari FishingPanel..."
+local statusText = "Menunggu FishingPanel..."
 
 local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
@@ -38,26 +33,11 @@ LocalPlayer.Idled:Connect(function()
     end
 end)
 
--- 2. Simulasi Tahan/Lepas Murni
-local function setHoldInput(shouldHold)
-    if isHolding == shouldHold then return end
-    isHolding = shouldHold
-
-    local vp = Camera.ViewportSize
-    local cx, cy = vp.X * 0.5, vp.Y * 0.65
-
-    pcall(function()
-        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, shouldHold, game, 0)
-    end)
-    pcall(function()
-        VirtualInputManager:SendTouchEvent(1, shouldHold and 0 or 2, cx, cy)
-    end)
-end
-
--- 3. Pindai Koneksi Aktif FishingPanel Secara Dinamis (Tanpa Cache Basi)
-local function scanLiveFishingPanel()
+-- 2. Bekukan Posisi Ikan & Jarum di Tengah (0.5) pada SproutClient.FishingPanel
+local function freezeFishingPositions()
     if typeof(getconnections) ~= "function" or typeof(debug.getupvalues) ~= "function" then
-        return false, nil, nil, nil, "Executor tidak support getconnections"
+        statusText = "Executor tidak support debug.getupvalues"
+        return false
     end
 
     local activeFn = nil
@@ -76,62 +56,63 @@ local function scanLiveFishingPanel()
     end
 
     if not activeFn then
-        return false, nil, nil, nil, "Menunggu koneksi FishingPanel..."
+        statusText = "Menunggu koneksi FishingPanel..."
+        return false
     end
 
     local ok, upvals = pcall(debug.getupvalues, activeFn)
     if not ok or type(upvals) ~= "table" then
-        return false, nil, nil, nil, "Gagal baca upvalues"
+        statusText = "Gagal membaca upvalues"
+        return false
     end
 
     local stateTable = nil
     local sessionTable = nil
-    local needleVal = nil
+    local needleIndex = nil
 
     for idx, val in pairs(upvals) do
         if type(val) == "table" then
-            if val.fish ~= nil or val.progress ~= nil or val.inside ~= nil then
+            if val.fish ~= nil and val.progress ~= nil then
                 stateTable = val
-            elseif val.phase ~= nil or val.zone ~= nil then
+            elseif val.phase ~= nil then
                 sessionTable = val
             end
-        elseif type(val) == "number" and val >= 0 and val <= 1 then
-            -- Abaikan angka bulat 0 atau 1 kecuali jika memang berada di indeks 13 (jarum)
-            if idx == 13 or (val > 0 and val < 1) then
-                needleVal = val
+        elseif type(val) == "number" and val > 0 and val < 1 then
+            -- Upvalue [13] adalah posisi float jarum (0.0 - 1.0)
+            if idx == 13 or needleIndex == nil then
+                needleIndex = idx
             end
         end
     end
 
-    local phaseStr = sessionTable and tostring(sessionTable.phase) or "none"
-    local isReel = (phaseStr == "reel")
-
-    -- Cek juga apakah FishingInput atau ReelPanel sedang tampil di layar
+    local isReel = (sessionTable and sessionTable.phase == "reel")
     local fInput = PlayerGui:FindFirstChild("FishingInput") or PlayerGui:FindFirstChild("fishinginput")
     if fInput and fInput:IsA("ScreenGui") and fInput.Enabled then
         isReel = true
     end
 
-    local sproutHud = PlayerGui:FindFirstChild("SproutHud")
-    if sproutHud and sproutHud.Enabled then
-        local rp = sproutHud:FindFirstChild("ReelPanel", true)
-        if rp and rp:IsA("GuiObject") and rp.Visible then
-            isReel = true
-        end
-    end
-
     if isReel and stateTable then
-        local fishPos = tonumber(stateTable.fish) or 0.5
-        local curNeedle = tonumber(needleVal) or fishPos
-        local prog = tonumber(stateTable.progress) or 0
-        local infoStr = string.format("REEL | P:%d%% | N:%.2f F:%.2f", math.floor(prog * 100), curNeedle, fishPos)
-        return true, curNeedle, fishPos, prog, infoStr
+        -- Kunci target ikan di tengah (0.5) dan bekukan timer stun jika ada
+        stateTable.fish = 0.5
+        if stateTable.frozenUntil ~= nil then
+            stateTable.frozenUntil = -1
+        end
+
+        -- Samakan posisi jarum ke 0.5 agar selalu tepat di atas target
+        if needleIndex and typeof(debug.setupvalue) == "function" then
+            pcall(debug.setupvalue, activeFn, needleIndex, 0.5)
+        end
+
+        local progPct = math.floor((tonumber(stateTable.progress) or 0) * 100)
+        statusText = string.format("LOCKED 0.5 | Progress: %d%%", progPct)
+        return true
     end
 
-    return false, nil, nil, nil, string.format("Terhubung (Phase: %s)", phaseStr)
+    statusText = string.format("Siap (Phase: %s)", sessionTable and tostring(sessionTable.phase) or "idle")
+    return false
 end
 
--- 4. Klik 1x untuk Lempar Kail Berikutnya
+-- 3. Klik 1x untuk Lempar Kail Berikutnya Setelah Minigame Selesai
 local function executeSingleCast()
     local vp = Camera.ViewportSize
     local cx, cy = vp.X * 0.5, vp.Y * 0.65
@@ -149,56 +130,18 @@ local function executeSingleCast()
     end)
 end
 
--- 5. Loop Kontrol Utama di RenderStepped
-local stepName = "Forge909_DynTrack_" .. randomId()
-RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(dt)
+-- 4. Loop Prioritas Pertama (Sebelum RenderStepped FishingPanel Baris 316 Dieksekusi)
+local stepName = "Forge909_Freeze_" .. randomId()
+RunService:BindToRenderStep(stepName, Enum.RenderPriority.First.Value, function()
     if not isEnabled then
-        setHoldInput(false)
-        lastNeedlePos = nil
-        debugStatus = "OFF"
+        statusText = "OFF"
         return
     end
 
-    local isReeling, curNeedle, fishPos, prog, statusText = scanLiveFishingPanel()
-    debugStatus = statusText
+    local isReelingNow = freezeFishingPositions()
 
-    if isReeling and curNeedle and fishPos then
-        local vel = 0
-        if lastNeedlePos and dt > 0 then
-            vel = (curNeedle - lastNeedlePos) / dt
-
-            -- Auto-kalibrasi arah gerak (Hold naik atau turun)
-            if isHolding and math.abs(vel) > 0.08 then
-                if (holdIncreasesValue and vel < -0.08) or (not holdIncreasesValue and vel > 0.08) then
-                    wrongDirCount = wrongDirCount + 1
-                    if wrongDirCount >= 5 then
-                        holdIncreasesValue = not holdIncreasesValue
-                        wrongDirCount = 0
-                    end
-                else
-                    wrongDirCount = 0
-                end
-            end
-        end
-        lastNeedlePos = curNeedle
-
-        -- Prediksi 0.065s ke depan agar jarum menempel di posisi fishPos
-        local predicted = curNeedle + (vel * 0.065)
-        local diff = fishPos - predicted
-
-        if holdIncreasesValue then
-            setHoldInput(diff > 0)
-        else
-            setHoldInput(diff < 0)
-        end
-    else
-        lastNeedlePos = nil
-        wrongDirCount = 0
-        setHoldInput(false)
-    end
-
-    -- Tepat setelah minigame selesai: tunggu 1.1 detik lalu klik 1x
-    if wasReeling and not isReeling and autoCastOnEnd and not tapScheduled then
+    -- Tepat setelah fase reel berakhir (true -> false): tunggu 1.1 detik lalu klik 1x
+    if wasReeling and not isReelingNow and autoCastOnEnd and not tapScheduled then
         tapScheduled = true
         task.spawn(function()
             task.wait(1.1)
@@ -209,10 +152,10 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
         end)
     end
 
-    wasReeling = isReeling
+    wasReeling = isReelingNow
 end)
 
--- 6. Panel Kontrol Mini (gethui)
+-- 5. Panel Kontrol Mini (Tersembunyi di gethui)
 local function buildUI()
     local parentTarget = CoreGui
     if typeof(gethui) == "function" then
@@ -227,7 +170,7 @@ local function buildUI()
 
     local frame = Instance.new("Frame")
     frame.Name = randomId()
-    frame.Size = UDim2.new(0, 240, 0, 74)
+    frame.Size = UDim2.new(0, 235, 0, 74)
     frame.Position = UDim2.new(0.05, 0, 0.25, 0)
     frame.BackgroundColor3 = Color3.fromRGB(18, 20, 24)
     frame.BorderSizePixel = 0
@@ -241,7 +184,7 @@ local function buildUI()
     toggleBtn.Size = UDim2.new(1, -16, 0, 32)
     toggleBtn.Position = UDim2.new(0, 8, 0, 8)
     toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
-    toggleBtn.Text = "DYNAMIC TRACKER: ON"
+    toggleBtn.Text = "FREEZE BAR 0.5: ON"
     toggleBtn.TextColor3 = Color3.fromRGB(90, 255, 130)
     toggleBtn.Font = Enum.Font.GothamBold
     toggleBtn.TextSize = 11
@@ -253,7 +196,7 @@ local function buildUI()
     statusLbl.Size = UDim2.new(1, -16, 0, 22)
     statusLbl.Position = UDim2.new(0, 8, 0, 44)
     statusLbl.BackgroundTransparency = 1
-    statusLbl.Text = debugStatus
+    statusLbl.Text = statusText
     statusLbl.TextColor3 = Color3.fromRGB(170, 175, 185)
     statusLbl.Font = Enum.Font.Code
     statusLbl.TextSize = 10
@@ -261,8 +204,8 @@ local function buildUI()
 
     task.spawn(function()
         while sg.Parent do
-            statusLbl.Text = debugStatus
-            if string.find(debugStatus, "REEL", 1, true) then
+            statusLbl.Text = statusText
+            if string.find(statusText, "LOCKED", 1, true) then
                 statusLbl.TextColor3 = Color3.fromRGB(100, 255, 150)
             else
                 statusLbl.TextColor3 = Color3.fromRGB(185, 195, 210)
@@ -273,8 +216,7 @@ local function buildUI()
 
     toggleBtn.MouseButton1Click:Connect(function()
         isEnabled = not isEnabled
-        if not isEnabled then setHoldInput(false) end
-        toggleBtn.Text = isEnabled and "DYNAMIC TRACKER: ON" or "DYNAMIC TRACKER: OFF"
+        toggleBtn.Text = isEnabled and "FREEZE BAR 0.5: ON" or "FREEZE BAR 0.5: OFF"
         toggleBtn.TextColor3 = isEnabled and Color3.fromRGB(90, 255, 130) or Color3.fromRGB(255, 90, 90)
     end)
 end
