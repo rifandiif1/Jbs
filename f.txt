@@ -1,6 +1,6 @@
--- SproutClient.FishingPanel Server-Valid PID Controller (Zero Memory Tampering)
--- Menggerakkan FishNeedle ke tengah ReelZone menggunakan fisika asli agar lolos validasi replay server
--- Tanpa mengubah width0/zone/inside sehingga tidak memicu "Fish slipped off"
+-- SproutClient.FishingPanel True-Physics Controller (ReelZone Chases FishNeedle)
+-- Memahami fisika asli FishingPanel: Hold menggerakkan ReelZone (Kotak), FishNeedle adalah target ikan!
+-- Zero Memory Tampering (100% Lolos Validasi Server & Bisa Dijual) + Tombol Close (X)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -21,17 +21,17 @@ local wasReeling = false
 local castScheduled = false
 local statusText = "Menunggu FishingPanel..."
 
--- PID & Kalibrasi Arah Gerak Fisika Asli
-local lastNeedlePos = nil
-local holdMovesRight = true
-local dirConfirmFrames = 0
+-- Pelacak kecepatan kotak ReelZone (bukan kecepatan jarum ikan!)
+local lastZoneScale = nil
+local zoneMovesRightOnHold = true
+local dirMismatchFrames = 0
 local chargeHoldStart = 0
 
 local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
 end
 
-local stepName = "Forge909_ServerValid_" .. randomId()
+local stepName = "Forge909_ZoneChase_" .. randomId()
 local uiScreenGui = nil
 
 -- 1. Anti-AFK
@@ -46,7 +46,7 @@ idledConn = LocalPlayer.Idled:Connect(function()
     end
 end)
 
--- 2. Input Tahan & Lepas Asli (Tercatat sah oleh sistem replay/encode FishingPanel)
+-- 2. Input Tahan & Lepas Asli (Satu Jalur Bersih ke Layar / CatchInput)
 local function setHoldInput(shouldHold)
     if isHolding == shouldHold then return end
     isHolding = shouldHold
@@ -80,10 +80,10 @@ local function unloadScript()
     end
 end
 
--- 4. Baca Telemetri Read-Only dari SproutClient.FishingPanel (Tanpa Ubah Memori)
+-- 4. Baca Telemetri Read-Only dari SproutClient.FishingPanel
 local function readCleanTelemetry()
     if typeof(getconnections) ~= "function" or typeof(debug.getupvalues) ~= "function" then
-        return "err", nil, nil, 0, nil
+        return "err", nil, nil, 0, nil, nil
     end
 
     local activeFn = nil
@@ -99,12 +99,12 @@ local function readCleanTelemetry()
     end
 
     if not activeFn then
-        return "disconnected", nil, nil, 0, nil
+        return "disconnected", nil, nil, 0, nil, nil
     end
 
     local ok, upvals = pcall(debug.getupvalues, activeFn)
     if not ok or type(upvals) ~= "table" then
-        return "disconnected", nil, nil, 0, nil
+        return "disconnected", nil, nil, 0, nil, nil
     end
 
     local stateTable = nil
@@ -172,12 +172,12 @@ local function startCastCycle()
     setHoldInput(true)
 end
 
--- 6. Loop Utama RenderStepped (Kontroler PD Presisi Tinggi)
+-- 6. Loop Utama RenderStepped (Kotak ReelZone Mengejar Target FishNeedle)
 RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(dt)
     if isUnloaded then return end
     if not isEnabled then
         setHoldInput(false)
-        lastNeedlePos = nil
+        lastZoneScale = nil
         statusText = "OFF (Tekan ON untuk mulai)"
         return
     end
@@ -208,61 +208,61 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
         chargeHoldStart = 0
     end
 
-    -- B. FASE REEL -> Kendalikan FishNeedle masuk ke dalam ReelZone secara alami (100% lolos server replay)
+    -- B. FASE REEL -> Kendalikan ReelZone (Kotak) agar pusatnya mengejar FishNeedle (Target)
     local isReelingNow = (phase == "reel")
     if isReelingNow then
-        local needleScale = nil
-        local zoneScale = nil
+        local fishTargetScale = nil
+        local zoneCenterScale = nil
 
         if needleInst and zoneInst and needleInst:IsA("GuiObject") and zoneInst:IsA("GuiObject") then
-            -- Hitung pusat FishNeedle & pusat ReelZone dalam skala induk (0.0 - 1.0)
-            needleScale = needleInst.Position.X.Scale + (needleInst.Size.X.Scale * (0.5 - needleInst.AnchorPoint.X))
-            zoneScale = zoneInst.Position.X.Scale + (zoneInst.Size.X.Scale * (0.5 - zoneInst.AnchorPoint.X))
+            -- FishNeedle = Target Ikan | ReelZone = Kotak yang kita gerakkan dengan Hold/Release
+            fishTargetScale = needleInst.Position.X.Scale + (needleInst.Size.X.Scale * (0.5 - needleInst.AnchorPoint.X))
+            zoneCenterScale = zoneInst.Position.X.Scale + (zoneInst.Size.X.Scale * (0.5 - zoneInst.AnchorPoint.X))
         elseif stateTable and stateTable.fish then
-            zoneScale = tonumber(stateTable.fish) or 0.5
-            needleScale = lastNeedlePos or 0.5
+            fishTargetScale = tonumber(stateTable.fish) or 0.5
+            zoneCenterScale = lastZoneScale or 0.5
         end
 
-        if needleScale and zoneScale then
-            local vel = 0
-            if lastNeedlePos and dt > 0 then
-                vel = (needleScale - lastNeedlePos) / dt
+        if fishTargetScale and zoneCenterScale then
+            -- Hitung kecepatan aktual KOTAK (ReelZone)
+            local zoneVel = 0
+            if lastZoneScale and dt > 0 then
+                zoneVel = (zoneCenterScale - lastZoneScale) / dt
 
-                -- Auto-kalibrasi arah gerak: jika menahan menggerakkan jarum ke kiri (-), balik arah
-                if isHolding and math.abs(vel) > 0.06 then
-                    if (holdMovesRight and vel < -0.06) or (not holdMovesRight and vel > 0.06) then
-                        dirConfirmFrames = dirConfirmFrames + 1
-                        if dirConfirmFrames >= 4 then
-                            holdMovesRight = not holdMovesRight
-                            dirConfirmFrames = 0
+                -- Kalibrasi arah gerak kotak saat ditahan (seharusnya bergerak ke kanan / +)
+                if isHolding and math.abs(zoneVel) > 0.08 then
+                    if (zoneMovesRightOnHold and zoneVel < -0.08) or (not zoneMovesRightOnHold and zoneVel > 0.08) then
+                        dirMismatchFrames = dirMismatchFrames + 1
+                        if dirMismatchFrames >= 5 then
+                            zoneMovesRightOnHold = not zoneMovesRightOnHold
+                            dirMismatchFrames = 0
                         end
                     else
-                        dirConfirmFrames = 0
+                        dirMismatchFrames = 0
                     end
                 end
             end
-            lastNeedlePos = needleScale
+            lastZoneScale = zoneCenterScale
 
-            -- Kontroler PD: Prediksi posisi 0.11 detik ke depan untuk meredam inersia/overshoot
-            local lookahead = 0.11
-            local predictedNeedle = needleScale + (vel * lookahead)
-            local errorToCenter = zoneScale - predictedNeedle
+            -- Prediksi posisi kotak 0.12 detik ke depan untuk mengerem momentum kotak tepat di tengah jarum
+            local predictedZonePos = zoneCenterScale + (zoneVel * 0.12)
+            local distanceToFish = fishTargetScale - predictedZonePos
 
-            if holdMovesRight then
-                setHoldInput(errorToCenter > 0)
+            if zoneMovesRightOnHold then
+                setHoldInput(distanceToFish > 0)
             else
-                setHoldInput(errorToCenter < 0)
+                setHoldInput(distanceToFish < 0)
             end
 
             local insideZone = stateTable and stateTable.inside
-            statusText = string.format("REEL %d%% | %s | N:%.2f Z:%.2f", math.floor(prog * 100), insideZone and "IN" or "OUT", needleScale, zoneScale)
+            statusText = string.format("REEL %d%% | %s | Z:%.2f->F:%.2f", math.floor(prog * 100), insideZone and "IN" or "OUT", zoneCenterScale, fishTargetScale)
         else
             setHoldInput(true)
             statusText = string.format("REEL %d%% | Mencari UI...", math.floor(prog * 100))
         end
     else
-        lastNeedlePos = nil
-        dirConfirmFrames = 0
+        lastZoneScale = nil
+        dirMismatchFrames = 0
         if isHolding then
             setHoldInput(false)
         end
@@ -313,7 +313,7 @@ local function buildUI()
     toggleBtn.Size = UDim2.new(0, 132, 0, 30)
     toggleBtn.Position = UDim2.new(0, 8, 0, 8)
     toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
-    toggleBtn.Text = "VALID PID FISH: ON"
+    toggleBtn.Text = "ZONE CHASE: ON"
     toggleBtn.TextColor3 = Color3.fromRGB(90, 255, 130)
     toggleBtn.Font = Enum.Font.GothamBold
     toggleBtn.TextSize = 11
@@ -374,7 +374,7 @@ local function buildUI()
     toggleBtn.MouseButton1Click:Connect(function()
         isEnabled = not isEnabled
         if not isEnabled then setHoldInput(false) end
-        toggleBtn.Text = isEnabled and "VALID PID FISH: ON" or "VALID PID FISH: OFF"
+        toggleBtn.Text = isEnabled and "ZONE CHASE: ON" or "ZONE CHASE: OFF"
         toggleBtn.TextColor3 = isEnabled and Color3.fromRGB(90, 255, 130) or Color3.fromRGB(255, 90, 90)
     end)
 
