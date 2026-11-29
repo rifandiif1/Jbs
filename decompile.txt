@@ -1,0 +1,262 @@
+-- SproutClient.FishingPanel Deep Inspector & Decompiler
+-- Mengekstrak kode sumber FishingPanel + merekam reaksi fisika asli saat tombol ditahan
+-- Dilengkapi tombol COPY & tombol CLOSE (X)
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerScripts = LocalPlayer:WaitForChild("PlayerScripts")
+
+local isUnloaded = false
+local reportResult = ""
+local outLabel = nil
+
+local function randomId()
+    return string.gsub(HttpService:GenerateGUID(false), "-", "")
+end
+
+local uiScreenGui = nil
+
+-- 1. Ekstrak & Decompile SproutClient.FishingPanel + Cek Upvalue Real-Time
+local function runDeepDiagnostic()
+    local lines = { "=== DIAGNOSTIK SPROUTCLIENT.FISHINGPANEL ===" }
+
+    -- A. Cari ModuleScript / LocalScript FishingPanel di PlayerScripts
+    local sproutClient = PlayerScripts:FindFirstChild("SproutClient")
+    local fishingModule = sproutClient and sproutClient:FindFirstChild("FishingPanel", true)
+
+    if fishingModule then
+        table.insert(lines, "Module Ditemukan: " .. fishingModule:GetFullName() .. " (" .. fishingModule.ClassName .. ")")
+        if typeof(decompile) == "function" then
+            local ok, src = pcall(decompile, fishingModule)
+            if ok and type(src) == "string" and #src > 20 then
+                table.insert(lines, "\n--- HASIL DECOMPILE FISHINGPANEL ---")
+                table.insert(lines, src)
+                table.insert(lines, "--- AKHIR DECOMPILE ---\n")
+            else
+                table.insert(lines, "Decompile gagal/kosong: " .. tostring(src))
+            end
+        else
+            table.insert(lines, "Executor tidak mendukung fungsi decompile().")
+        end
+    else
+        table.insert(lines, "Module FishingPanel tidak ditemukan langsung di PlayerScripts.")
+    end
+
+    -- B. Baca Koneksi RenderStepped FishingPanel & Semua Upvalue Angka/Tabelnya
+    if typeof(getconnections) == "function" and typeof(debug.getupvalues) == "function" then
+        for _, conn in ipairs(getconnections(RunService.RenderStepped)) do
+            local fn = conn.Function
+            if fn and conn.Enabled and not isexecutorclosure(fn) then
+                local info = debug.getinfo(fn)
+                if info and info.source and string.find(info.source, "FishingPanel", 1, true) then
+                    table.insert(lines, "\n--- SNAPSHOT UPVALUES SAAT INI ---")
+                    local ok, upvals = pcall(debug.getupvalues, fn)
+                    if ok and type(upvals) == "table" then
+                        for idx, val in pairs(upvals) do
+                            local t = typeof(val)
+                            if t == "number" or t == "boolean" or t == "string" then
+                                table.insert(lines, string.format("[%d] (%s) = %s", idx, t, tostring(val)))
+                            elseif t == "Instance" then
+                                local extra = ""
+                                if val:IsA("GuiObject") then
+                                    extra = string.format(" | PosX:%.3f SizeX:%.3f Vis:%s", val.Position.X.Scale, val.Size.X.Scale, tostring(val.Visible))
+                                end
+                                table.insert(lines, string.format("[%d] (Instance:%s) = %s%s", idx, val.ClassName, val.Name, extra))
+                            elseif t == "table" then
+                                local sub = {}
+                                for k, v in pairs(val) do
+                                    if typeof(v) ~= "function" and typeof(v) ~= "table" then
+                                        table.insert(sub, tostring(k) .. "=" .. tostring(v))
+                                    end
+                                end
+                                if #sub > 0 then
+                                    table.insert(lines, string.format("[%d] (Table) = {%s}", idx, table.concat(sub, ", ")))
+                                end
+                            end
+                        end
+                    end
+                    break
+                end
+            end
+        end
+    end
+
+    reportResult = table.concat(lines, "\n")
+    if outLabel then
+        outLabel.Text = string.sub(reportResult, 1, 3500) -- Preview di layar, lengkap saat di-COPY
+    end
+end
+
+-- 2. Rekam Perubahan Upvalue & UI Saat Kamu Menahan Tombol Manual (1.5 Detik)
+local function recordManualHoldPhysics()
+    local activeFn = nil
+    for _, conn in ipairs(getconnections(RunService.RenderStepped)) do
+        local fn = conn.Function
+        if fn and conn.Enabled and not isexecutorclosure(fn) then
+            local info = debug.getinfo(fn)
+            if info and info.source and string.find(info.source, "FishingPanel", 1, true) then
+                activeFn = fn
+                break
+            end
+        end
+    end
+
+    if not activeFn then
+        reportResult = "Mulai memancing dulu sampai bar muncul, lalu tekan REKAM FISIKA!"
+        if outLabel then outLabel.Text = reportResult end
+        return
+    end
+
+    local logs = { "=== REKAMAN FISIKA MANUAL (1.5 DETIK) ===" }
+    table.insert(logs, "TEKAN & TAHAN LAYAR SEKARANG SELAMA 1 DETIK!")
+    if outLabel then outLabel.Text = table.concat(logs, "\n") end
+
+    for i = 1, 15 do
+        task.wait(0.1)
+        if isUnloaded then return end
+        local ok, upvals = pcall(debug.getupvalues, activeFn)
+        if ok and type(upvals) == "table" then
+            local needlePos, zonePos, fishVal, progVal, insideVal = "?", "?", "?", "?", "?"
+            for _, val in pairs(upvals) do
+                if typeof(val) == "Instance" then
+                    if val.Name == "FishNeedle" then
+                        needlePos = string.format("%.3f", val.Position.X.Scale)
+                    elseif val.Name == "ReelZone" then
+                        zonePos = string.format("%.3f", val.Position.X.Scale)
+                    end
+                elseif type(val) == "table" and val.fish ~= nil then
+                    fishVal = string.format("%.3f", tonumber(val.fish) or 0)
+                    progVal = string.format("%.2f", tonumber(val.progress) or 0)
+                    insideVal = tostring(val.inside)
+                end
+            end
+            table.insert(logs, string.format("t=%.1fs | NeedleX:%s | ZoneX:%s | fish:%s | inside:%s | prog:%s", i * 0.1, needlePos, zonePos, fishVal, insideVal, progVal))
+        end
+    end
+
+    reportResult = table.concat(logs, "\n")
+    if outLabel then outLabel.Text = reportResult end
+end
+
+-- 3. UI Panel Diagnostik dengan Tombol Close (X)
+local function buildUI()
+    local parentTarget = CoreGui
+    if typeof(gethui) == "function" then
+        pcall(function() parentTarget = gethui() end)
+    end
+
+    uiScreenGui = Instance.new("ScreenGui")
+    uiScreenGui.Name = randomId()
+    uiScreenGui.ResetOnSpawn = false
+    uiScreenGui.DisplayOrder = 999999
+    uiScreenGui.Parent = parentTarget
+
+    local frame = Instance.new("Frame")
+    frame.Name = randomId()
+    frame.Size = UDim2.new(0, 340, 0, 230)
+    frame.Position = UDim2.new(0.05, 0, 0.2, 0)
+    frame.BackgroundColor3 = Color3.fromRGB(16, 18, 22)
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Draggable = true
+    frame.Parent = uiScreenGui
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+    local decompBtn = Instance.new("TextButton")
+    decompBtn.Name = randomId()
+    decompBtn.Size = UDim2.new(0, 105, 0, 28)
+    decompBtn.Position = UDim2.new(0, 8, 0, 8)
+    decompBtn.BackgroundColor3 = Color3.fromRGB(35, 110, 65)
+    decompBtn.Text = "1. DECOMPILE"
+    decompBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    decompBtn.Font = Enum.Font.GothamBold
+    decompBtn.TextSize = 10
+    decompBtn.Parent = frame
+    Instance.new("UICorner", decompBtn).CornerRadius = UDim.new(0, 6)
+
+    local physBtn = Instance.new("TextButton")
+    physBtn.Name = randomId()
+    physBtn.Size = UDim2.new(0, 105, 0, 28)
+    physBtn.Position = UDim2.new(0, 118, 0, 8)
+    physBtn.BackgroundColor3 = Color3.fromRGB(130, 85, 30)
+    physBtn.Text = "2. REKAM FISIKA"
+    physBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    physBtn.Font = Enum.Font.GothamBold
+    physBtn.TextSize = 10
+    physBtn.Parent = frame
+    Instance.new("UICorner", physBtn).CornerRadius = UDim.new(0, 6)
+
+    local copyBtn = Instance.new("TextButton")
+    copyBtn.Name = randomId()
+    copyBtn.Size = UDim2.new(0, 65, 0, 28)
+    copyBtn.Position = UDim2.new(0, 228, 0, 8)
+    copyBtn.BackgroundColor3 = Color3.fromRGB(40, 80, 125)
+    copyBtn.Text = "COPY"
+    copyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    copyBtn.Font = Enum.Font.GothamBold
+    copyBtn.TextSize = 10
+    copyBtn.Parent = frame
+    Instance.new("UICorner", copyBtn).CornerRadius = UDim.new(0, 6)
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Name = randomId()
+    closeBtn.Size = UDim2.new(0, 32, 0, 28)
+    closeBtn.Position = UDim2.new(1, -40, 0, 8)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(145, 45, 45)
+    closeBtn.Text = "X"
+    closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 11
+    closeBtn.Parent = frame
+    Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Name = randomId()
+    scroll.Size = UDim2.new(1, -16, 1, -46)
+    scroll.Position = UDim2.new(0, 8, 0, 40)
+    scroll.BackgroundColor3 = Color3.fromRGB(10, 11, 14)
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 4
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.Parent = frame
+    Instance.new("UICorner", scroll).CornerRadius = UDim.new(0, 6)
+
+    outLabel = Instance.new("TextLabel")
+    outLabel.Name = randomId()
+    outLabel.Size = UDim2.new(1, -10, 0, 0)
+    outLabel.AutomaticSize = Enum.AutomaticSize.Y
+    outLabel.Position = UDim2.new(0, 5, 0, 4)
+    outLabel.BackgroundTransparency = 1
+    outLabel.Text = "Klik '1. DECOMPILE' untuk ambil kode FishingPanel, atau mulai memancing lalu klik '2. REKAM FISIKA'."
+    outLabel.TextColor3 = Color3.fromRGB(215, 225, 235)
+    outLabel.Font = Enum.Font.Code
+    outLabel.TextSize = 10
+    outLabel.TextWrapped = true
+    outLabel.TextXAlignment = Enum.TextXAlignment.Left
+    outLabel.Parent = scroll
+
+    decompBtn.MouseButton1Click:Connect(runDeepDiagnostic)
+    physBtn.MouseButton1Click:Connect(function()
+        task.spawn(recordManualHoldPhysics)
+    end)
+    copyBtn.MouseButton1Click:Connect(function()
+        if typeof(setclipboard) == "function" then
+            setclipboard(reportResult)
+            copyBtn.Text = "OK!"
+            task.delay(1.2, function()
+                if copyBtn and copyBtn.Parent then copyBtn.Text = "COPY" end
+            end)
+        end
+    end)
+    closeBtn.MouseButton1Click:Connect(function()
+        isUnloaded = true
+        if uiScreenGui then uiScreenGui:Destroy() end
+    end)
+end
+
+buildUI()
