@@ -1,6 +1,6 @@
--- FishingPanel Exact Memory-Guided Physics Controller (SproutClient.FishingPanel)
--- Membaca posisi float internal (fish vs needle) tanpa merusak width0/zone/replay
--- Lolos validasi anti-tamper & ID ikan 100% sah untuk dijual ke NPC
+-- Dynamic FishingPanel Memory Tracker (Fresh Closure Scan + Live Telemetry)
+-- Target: Players.<User>.PlayerScripts.SproutClient.FishingPanel
+-- Zero Memory Tampering (Server-Valid Fish ID) + 1x Auto-Cast
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -22,6 +22,7 @@ local tapScheduled = false
 local lastNeedlePos = nil
 local holdIncreasesValue = true
 local wrongDirCount = 0
+local debugStatus = "Mencari FishingPanel..."
 
 local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
@@ -37,7 +38,7 @@ LocalPlayer.Idled:Connect(function()
     end
 end)
 
--- 2. Simulasi Tahan/Lepas Murni agar terbaca sah oleh sistem replay/encode FishingPanel
+-- 2. Simulasi Tahan/Lepas Murni
 local function setHoldInput(shouldHold)
     if isHolding == shouldHold then return end
     isHolding = shouldHold
@@ -53,76 +54,84 @@ local function setHoldInput(shouldHold)
     end)
 end
 
--- 3. Ambil Fungsi RenderStepped dari SproutClient.FishingPanel
-local cachedFishingFn = nil
-local function getFishingPanelFn()
-    if cachedFishingFn and islclosure(cachedFishingFn) then
-        return cachedFishingFn
+-- 3. Pindai Koneksi Aktif FishingPanel Secara Dinamis (Tanpa Cache Basi)
+local function scanLiveFishingPanel()
+    if typeof(getconnections) ~= "function" or typeof(debug.getupvalues) ~= "function" then
+        return false, nil, nil, nil, "Executor tidak support getconnections"
     end
-    if typeof(getconnections) ~= "function" then return nil end
 
-    for _, conn in ipairs(getconnections(RunService.RenderStepped)) do
-        local fn = conn.Function
-        if fn and conn.Enabled and not isexecutorclosure(fn) then
-            local info = debug.getinfo(fn)
-            if info and info.source and string.find(info.source, "FishingPanel", 1, true) then
-                cachedFishingFn = fn
-                return fn
+    local activeFn = nil
+    for _, sig in ipairs({ RunService.RenderStepped, RunService.Heartbeat }) do
+        for _, conn in ipairs(getconnections(sig)) do
+            local fn = conn.Function
+            if fn and conn.Enabled and not isexecutorclosure(fn) then
+                local info = debug.getinfo(fn)
+                if info and info.source and string.find(info.source, "FishingPanel", 1, true) then
+                    activeFn = fn
+                    break
+                end
             end
         end
-    end
-    return nil
-end
-
--- 4. Baca Nilai Float Target & Posisi Jarum Langsung dari Upvalue FishingPanel (Read-Only)
-local function readFishingTelemetry()
-    local fn = getFishingPanelFn()
-    if not fn or typeof(debug.getupvalues) ~= "function" then
-        return false, nil, nil, nil
+        if activeFn then break end
     end
 
-    local ok, upvals = pcall(debug.getupvalues, fn)
+    if not activeFn then
+        return false, nil, nil, nil, "Menunggu koneksi FishingPanel..."
+    end
+
+    local ok, upvals = pcall(debug.getupvalues, activeFn)
     if not ok or type(upvals) ~= "table" then
-        return false, nil, nil, nil
+        return false, nil, nil, nil, "Gagal baca upvalues"
     end
 
     local stateTable = nil
     local sessionTable = nil
-    local needleFloat = nil
+    local needleVal = nil
 
     for idx, val in pairs(upvals) do
         if type(val) == "table" then
-            if val.fish ~= nil and val.progress ~= nil then
+            if val.fish ~= nil or val.progress ~= nil or val.inside ~= nil then
                 stateTable = val
-            elseif val.phase ~= nil then
+            elseif val.phase ~= nil or val.zone ~= nil then
                 sessionTable = val
             end
         elseif type(val) == "number" and val >= 0 and val <= 1 then
-            -- Upvalue [13] di log adalah posisi jarum (0.4124...)
-            if idx == 13 or needleFloat == nil then
-                needleFloat = val
+            -- Abaikan angka bulat 0 atau 1 kecuali jika memang berada di indeks 13 (jarum)
+            if idx == 13 or (val > 0 and val < 1) then
+                needleVal = val
             end
         end
     end
 
-    local isReel = (sessionTable and sessionTable.phase == "reel")
+    local phaseStr = sessionTable and tostring(sessionTable.phase) or "none"
+    local isReel = (phaseStr == "reel")
+
+    -- Cek juga apakah FishingInput atau ReelPanel sedang tampil di layar
     local fInput = PlayerGui:FindFirstChild("FishingInput") or PlayerGui:FindFirstChild("fishinginput")
     if fInput and fInput:IsA("ScreenGui") and fInput.Enabled then
         isReel = true
     end
 
-    if isReel and stateTable then
-        -- Tentukan mana yang bergerak dan mana yang jadi target:
-        -- Di FishingPanel, salah satu dari (fish, needleFloat) adalah posisi jarum dan satunya zona target
-        local targetVal = stateTable.fish
-        local currentVal = needleFloat or stateTable.fish
-        return true, currentVal, targetVal, stateTable.progress
+    local sproutHud = PlayerGui:FindFirstChild("SproutHud")
+    if sproutHud and sproutHud.Enabled then
+        local rp = sproutHud:FindFirstChild("ReelPanel", true)
+        if rp and rp:IsA("GuiObject") and rp.Visible then
+            isReel = true
+        end
     end
 
-    return false, nil, nil, nil
+    if isReel and stateTable then
+        local fishPos = tonumber(stateTable.fish) or 0.5
+        local curNeedle = tonumber(needleVal) or fishPos
+        local prog = tonumber(stateTable.progress) or 0
+        local infoStr = string.format("REEL | P:%d%% | N:%.2f F:%.2f", math.floor(prog * 100), curNeedle, fishPos)
+        return true, curNeedle, fishPos, prog, infoStr
+    end
+
+    return false, nil, nil, nil, string.format("Terhubung (Phase: %s)", phaseStr)
 end
 
--- 5. Klik 1x untuk Lempar Kail Berikutnya (Mendukung tombol F atau klik layar)
+-- 4. Klik 1x untuk Lempar Kail Berikutnya
 local function executeSingleCast()
     local vp = Camera.ViewportSize
     local cx, cy = vp.X * 0.5, vp.Y * 0.65
@@ -140,24 +149,25 @@ local function executeSingleCast()
     end)
 end
 
--- 6. Loop Kontrol Presisi di RenderStepped (Read-Only Memory + Clean Input)
-local stepName = "Forge909_CleanTrack_" .. randomId()
+-- 5. Loop Kontrol Utama di RenderStepped
+local stepName = "Forge909_DynTrack_" .. randomId()
 RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(dt)
     if not isEnabled then
         setHoldInput(false)
         lastNeedlePos = nil
+        debugStatus = "OFF"
         return
     end
 
-    local isReeling, currentVal, targetVal, prog = readFishingTelemetry()
+    local isReeling, curNeedle, fishPos, prog, statusText = scanLiveFishingPanel()
+    debugStatus = statusText
 
-    if isReeling and currentVal and targetVal then
-        -- Hitung kecepatan perubahan posisi jarum (unit per detik)
+    if isReeling and curNeedle and fishPos then
         local vel = 0
         if lastNeedlePos and dt > 0 then
-            vel = (currentVal - lastNeedlePos) / dt
+            vel = (curNeedle - lastNeedlePos) / dt
 
-            -- Auto-deteksi apakah menahan klik membuat currentVal naik (+) atau turun (-)
+            -- Auto-kalibrasi arah gerak (Hold naik atau turun)
             if isHolding and math.abs(vel) > 0.08 then
                 if (holdIncreasesValue and vel < -0.08) or (not holdIncreasesValue and vel > 0.08) then
                     wrongDirCount = wrongDirCount + 1
@@ -170,11 +180,11 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
                 end
             end
         end
-        lastNeedlePos = currentVal
+        lastNeedlePos = curNeedle
 
-        -- Prediksi posisi 0.065 detik ke depan (kompensasi inersia fisika FishingPanel)
-        local predictedVal = currentVal + (vel * 0.065)
-        local diff = targetVal - predictedVal
+        -- Prediksi 0.065s ke depan agar jarum menempel di posisi fishPos
+        local predicted = curNeedle + (vel * 0.065)
+        local diff = fishPos - predicted
 
         if holdIncreasesValue then
             setHoldInput(diff > 0)
@@ -187,7 +197,7 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
         setHoldInput(false)
     end
 
-    -- Tepat setelah fase reel selesai: tunggu 1.1 detik lalu klik 1x untuk lempar ulang
+    -- Tepat setelah minigame selesai: tunggu 1.1 detik lalu klik 1x
     if wasReeling and not isReeling and autoCastOnEnd and not tapScheduled then
         tapScheduled = true
         task.spawn(function()
@@ -202,7 +212,7 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
     wasReeling = isReeling
 end)
 
--- 7. Panel Kontrol Mini (gethui)
+-- 6. Panel Kontrol Mini (gethui)
 local function buildUI()
     local parentTarget = CoreGui
     if typeof(gethui) == "function" then
@@ -217,7 +227,7 @@ local function buildUI()
 
     local frame = Instance.new("Frame")
     frame.Name = randomId()
-    frame.Size = UDim2.new(0, 230, 0, 74)
+    frame.Size = UDim2.new(0, 240, 0, 74)
     frame.Position = UDim2.new(0.05, 0, 0.25, 0)
     frame.BackgroundColor3 = Color3.fromRGB(18, 20, 24)
     frame.BorderSizePixel = 0
@@ -231,7 +241,7 @@ local function buildUI()
     toggleBtn.Size = UDim2.new(1, -16, 0, 32)
     toggleBtn.Position = UDim2.new(0, 8, 0, 8)
     toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
-    toggleBtn.Text = "MEMORY TRACKER: ON"
+    toggleBtn.Text = "DYNAMIC TRACKER: ON"
     toggleBtn.TextColor3 = Color3.fromRGB(90, 255, 130)
     toggleBtn.Font = Enum.Font.GothamBold
     toggleBtn.TextSize = 11
@@ -243,30 +253,28 @@ local function buildUI()
     statusLbl.Size = UDim2.new(1, -16, 0, 22)
     statusLbl.Position = UDim2.new(0, 8, 0, 44)
     statusLbl.BackgroundTransparency = 1
-    statusLbl.Text = "Read-Only Telemetry Ready"
+    statusLbl.Text = debugStatus
     statusLbl.TextColor3 = Color3.fromRGB(170, 175, 185)
-    statusLbl.Font = Enum.Font.Gotham
+    statusLbl.Font = Enum.Font.Code
     statusLbl.TextSize = 10
     statusLbl.Parent = frame
 
     task.spawn(function()
         while sg.Parent do
-            local reeling, cur, tgt, prog = readFishingTelemetry()
-            if reeling and prog then
-                statusLbl.Text = string.format("Prog: %d%% | %s", math.floor(prog * 100), isHolding and "HOLD" or "REL")
+            statusLbl.Text = debugStatus
+            if string.find(debugStatus, "REEL", 1, true) then
                 statusLbl.TextColor3 = Color3.fromRGB(100, 255, 150)
             else
-                statusLbl.Text = "Siap (Menunggu Reel...)"
                 statusLbl.TextColor3 = Color3.fromRGB(185, 195, 210)
             end
-            task.wait(0.2)
+            task.wait(0.15)
         end
     end)
 
     toggleBtn.MouseButton1Click:Connect(function()
         isEnabled = not isEnabled
         if not isEnabled then setHoldInput(false) end
-        toggleBtn.Text = isEnabled and "MEMORY TRACKER: ON" or "MEMORY TRACKER: OFF"
+        toggleBtn.Text = isEnabled and "DYNAMIC TRACKER: ON" or "DYNAMIC TRACKER: OFF"
         toggleBtn.TextColor3 = isEnabled and Color3.fromRGB(90, 255, 130) or Color3.fromRGB(255, 90, 90)
     end)
 end
