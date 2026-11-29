@@ -1,6 +1,5 @@
--- Auto-Fish Target: PlayerGui.fishinginput (Force Full-Width Catch Bar + 1x Vanish Tap)
+-- Global Minigame Bar Expander (Tracks "Click & Hold" Container) + 1x CatchInput Cast
 -- Zero-Hook / Anti-Tamper Safe + Server-Valid Fish ID + Anti-AFK
--- Executor: Arceus X Neo (Mobile / Android)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -17,7 +16,7 @@ local isEnabled = true
 local autoCastOnEnd = true
 local wasMinigameActive = false
 local tapScheduled = false
-local lockedBars = setmetatable({}, { __mode = "k" })
+local lockedZones = setmetatable({}, { __mode = "k" })
 
 local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
@@ -33,126 +32,153 @@ LocalPlayer.Idled:Connect(function()
     end
 end)
 
--- 2. Cari objek fishinginput di PlayerGui
-local function getFishingInputGui()
-    local exact = PlayerGui:FindFirstChild("fishinginput") or PlayerGui:FindFirstChild("FishingInput")
-    if exact then return exact end
+-- 2. Pengunci Lebar Zona Tangkap 100% (Anti-Override)
+local function forceZoneFull(zone)
+    if not zone or not zone.Parent or not isEnabled then return end
 
-    for _, child in ipairs(PlayerGui:GetChildren()) do
-        if string.lower(child.Name) == "fishinginput" then
-            return child
+    local constraint = zone:FindFirstChildOfClass("UISizeConstraint")
+    if constraint then constraint:Destroy() end
+
+    if zone.AnchorPoint.X ~= 0.5 then
+        zone.AnchorPoint = Vector2.new(0.5, zone.AnchorPoint.Y)
+    end
+
+    local targetSize = UDim2.new(1, 0, zone.Size.Y.Scale, zone.Size.Y.Offset)
+    if zone.Size ~= targetSize then
+        zone.Size = targetSize
+    end
+
+    local targetPos = UDim2.new(0.5, 0, zone.Position.Y.Scale, zone.Position.Y.Offset)
+    if zone.Position ~= targetPos then
+        zone.Position = targetPos
+    end
+end
+
+local function lockZone(zone)
+    if lockedZones[zone] then
+        forceZoneFull(zone)
+        return
+    end
+    lockedZones[zone] = true
+
+    zone:GetPropertyChangedSignal("Size"):Connect(function()
+        if isEnabled then
+            local targetSize = UDim2.new(1, 0, zone.Size.Y.Scale, zone.Size.Y.Offset)
+            if zone.Size ~= targetSize then
+                zone.Size = targetSize
+            end
+        end
+    end)
+
+    zone:GetPropertyChangedSignal("Position"):Connect(function()
+        if isEnabled then
+            local targetPos = UDim2.new(0.5, 0, zone.Position.Y.Scale, zone.Position.Y.Offset)
+            if zone.Position ~= targetPos then
+                zone.Position = targetPos
+            end
+        end
+    end)
+
+    forceZoneFull(zone)
+end
+
+-- 3. Cari Kontainer Minigame Lewat Teks "Click & Hold" di Seluruh PlayerGui
+local function findActiveMinigameContainer()
+    for _, gui in ipairs(PlayerGui:GetChildren()) do
+        if gui:IsA("ScreenGui") and gui.Enabled then
+            for _, desc in ipairs(gui:GetDescendants()) do
+                if desc:IsA("TextLabel") and desc.Visible then
+                    local txt = string.lower(desc.Text)
+                    if string.find(txt, "click & hold", 1, true) or string.find(txt, "hold anywhere", 1, true) or string.find(txt, "tekan & tahan", 1, true) then
+                        -- Naik ke parent utama minigame yang membungkus teks + batang bar
+                        local root = desc.Parent
+                        if root and root.Parent and root.Parent:IsA("GuiObject") and root.Parent.AbsoluteSize.Y < 350 then
+                            root = root.Parent
+                        end
+                        return root
+                    end
+                end
+            end
         end
     end
     return nil
 end
 
-local function isFishingInputActive(gui)
-    if not gui then return false end
-    if gui:IsA("ScreenGui") then
-        if not gui.Enabled then return false end
-        for _, child in ipairs(gui:GetChildren()) do
-            if child:IsA("GuiObject") and child.Visible then
-                return true
-            end
-        end
-        return false
-    elseif gui:IsA("GuiObject") then
-        return gui.Visible
-    end
-    return false
-end
-
--- 3. Paksa kotak penangkap melebar 100% dan diam di tengah (Anti-Override)
-local function forceBarFull(bar)
-    if not bar or not bar.Parent or not isEnabled then return end
-
-    -- Hapus batasan ukuran jika developer memasang UISizeConstraint
-    local constraint = bar:FindFirstChildOfClass("UISizeConstraint")
-    if constraint then
-        constraint:Destroy()
-    end
-
-    if bar.AnchorPoint.X ~= 0.5 then
-        bar.AnchorPoint = Vector2.new(0.5, bar.AnchorPoint.Y)
-    end
-
-    local targetSize = UDim2.new(1, 0, bar.Size.Y.Scale, bar.Size.Y.Offset)
-    if bar.Size ~= targetSize then
-        bar.Size = targetSize
-    end
-
-    local targetPos = UDim2.new(0.5, 0, bar.Position.Y.Scale, bar.Position.Y.Offset)
-    if bar.Position ~= targetPos then
-        bar.Position = targetPos
-    end
-end
-
-local function lockCatchBar(bar)
-    if lockedBars[bar] then
-        forceBarFull(bar)
-        return
-    end
-    lockedBars[bar] = true
-
-    bar:GetPropertyChangedSignal("Size"):Connect(function()
-        if isEnabled then
-            local targetSize = UDim2.new(1, 0, bar.Size.Y.Scale, bar.Size.Y.Offset)
-            if bar.Size ~= targetSize then
-                bar.Size = targetSize
-            end
-        end
-    end)
-
-    bar:GetPropertyChangedSignal("Position"):Connect(function()
-        if isEnabled then
-            local targetPos = UDim2.new(0.5, 0, bar.Position.Y.Scale, bar.Position.Y.Offset)
-            if bar.Position ~= targetPos then
-                bar.Position = targetPos
-            end
-        end
-    end)
-
-    forceBarFull(bar)
-end
-
--- Pindai semua kandidat kotak penangkap di dalam fishinginput berdasarkan bentuk & hierarki
-local function expandAllCatchBars(gui)
-    for _, desc in ipairs(gui:GetDescendants()) do
-        if desc:IsA("Frame") and desc.Visible and desc.Parent and desc.Parent:IsA("GuiObject") then
+-- Melebarkan zona tangkap di dalam kontainer minigame tanpa menyentuh jarum tipis atau progress bar bawah
+local function expandMinigameZone(container)
+    if not container then return end
+    for _, desc in ipairs(container:GetDescendants()) do
+        if (desc:IsA("Frame") or desc:IsA("ImageLabel")) and desc.Visible and desc.Parent and desc.Parent:IsA("GuiObject") then
             local pSize = desc.Parent.AbsoluteSize
             local dSize = desc.AbsoluteSize
             local low = string.lower(desc.Name)
 
-            -- Abaikan bar progres tipis di bawah (tinggi < 14px) atau latar belakang penuh
+            -- Abaikan garis jarum vertikal tipis (lebar < 16px) dan bar progres tipis di bawah (tinggi < 14px)
+            local isNeedle = dSize.X < 16
             local isProgressFill = string.find(low, "prog") or string.find(low, "fill") or (dSize.Y < 14)
 
-            if not isProgressFill and pSize.X > 120 and dSize.Y >= 16 and dSize.Y <= 95 then
-                -- Kotak penangkap memiliki lebar lebih kecil dari rel induknya (misal 15% - 85% lebar jalur)
-                if dSize.X >= 20 and dSize.X < (pSize.X * 0.92) then
-                    lockCatchBar(desc)
-                elseif lockedBars[desc] then
-                    forceBarFull(desc)
+            if not isNeedle and not isProgressFill and pSize.X > 150 and dSize.Y >= 16 and dSize.Y <= 90 then
+                -- Targetkan zona tangkap di dalam rel utama (lebar 15% - 92% dari rel induknya)
+                if dSize.X >= 25 and dSize.X < (pSize.X * 0.92) then
+                    lockZone(desc)
+                elseif lockedZones[desc] then
+                    forceZoneFull(desc)
                 end
             end
         end
     end
 end
 
--- 4. Tap Layar Tunggal Setelah Minigame Selesai
-local function executeSingleCastTap()
+-- 4. Cek apakah FishingInput / Minigame sedang aktif
+local function isFishingActive()
+    local fInput = PlayerGui:FindFirstChild("FishingInput") or PlayerGui:FindFirstChild("fishinginput")
+    local catchBtn = fInput and fInput:FindFirstChild("CatchInput")
+    local container = findActiveMinigameContainer()
+
+    if container then
+        return true, container
+    end
+    if fInput and fInput:IsA("ScreenGui") and fInput.Enabled and catchBtn and catchBtn.Visible then
+        return true, nil
+    end
+    return false, nil
+end
+
+-- 5. Eksekusi 1x Klik/Tap via FishingInput.CatchInput & Layar
+local function executeSingleCast()
+    local fInput = PlayerGui:FindFirstChild("FishingInput") or PlayerGui:FindFirstChild("fishinginput")
+    local catchBtn = fInput and fInput:FindFirstChild("CatchInput")
+
+    -- Pemicu langsung sinyal tombol CatchInput jika tersedia
+    if catchBtn and catchBtn:IsA("GuiButton") then
+        if typeof(getconnections) == "function" then
+            for _, sig in ipairs({ catchBtn.MouseButton1Down, catchBtn.MouseButton1Click, catchBtn.Activated }) do
+                for _, conn in ipairs(getconnections(sig)) do
+                    if conn.Function and conn.Enabled then
+                        task.spawn(function() pcall(conn.Function) end)
+                    end
+                end
+            end
+        elseif typeof(firesignal) == "function" then
+            pcall(firesignal, catchBtn.MouseButton1Down)
+            pcall(firesignal, catchBtn.MouseButton1Click)
+        end
+    end
+
+    -- Simulasi klik & sentuh di tengah layar (kompatibel PC & Android)
     local vp = Camera.ViewportSize
     local cx, cy = vp.X * 0.5, vp.Y * 0.5
 
     pcall(function()
-        VirtualInputManager:SendTouchEvent(1, 0, cx, cy)
-        task.wait(0.08)
-        VirtualInputManager:SendTouchEvent(1, 2, cx, cy)
+        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+        task.wait(0.07)
+        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
     end)
 
     pcall(function()
-        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-        task.wait(0.06)
-        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+        VirtualInputManager:SendTouchEvent(1, 0, cx, cy)
+        task.wait(0.07)
+        VirtualInputManager:SendTouchEvent(1, 2, cx, cy)
     end)
 
     local char = LocalPlayer.Character
@@ -162,34 +188,33 @@ local function executeSingleCastTap()
     end
 end
 
--- 5. Loop Utama RenderStep Prioritas Terakhir
+-- 6. Loop RenderStep Prioritas Akhir
 local stepName = "Forge909_" .. randomId()
 RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value + 10, function()
     if not isEnabled then return end
 
-    local fGui = getFishingInputGui()
-    local isActive = isFishingInputActive(fGui)
+    local active, container = isFishingActive()
 
-    if isActive and fGui then
-        expandAllCatchBars(fGui)
+    if active and container then
+        expandMinigameZone(container)
     end
 
-    -- Tepat saat fishinginput menghilang: tunggu 1.1 detik lalu tap 1x untuk lempar berikutnya
-    if wasMinigameActive and not isActive and autoCastOnEnd and not tapScheduled then
+    -- Tepat saat minigame berakhir: tunggu 1.1 detik lalu klik 1x untuk lempar kail berikutnya
+    if wasMinigameActive and not active and autoCastOnEnd and not tapScheduled then
         tapScheduled = true
         task.spawn(function()
             task.wait(1.1)
             if isEnabled and autoCastOnEnd then
-                executeSingleCastTap()
+                executeSingleCast()
             end
             tapScheduled = false
         end)
     end
 
-    wasMinigameActive = isActive
+    wasMinigameActive = active
 end)
 
--- 6. Panel Kontrol Tersembunyi (gethui)
+-- 7. Panel Kontrol Tersembunyi (gethui)
 local function buildControlUI()
     local parentTarget = CoreGui
     if typeof(gethui) == "function" then
@@ -205,7 +230,7 @@ local function buildControlUI()
     local frame = Instance.new("Frame")
     frame.Name = randomId()
     frame.Size = UDim2.new(0, 225, 0, 74)
-    frame.Position = UDim2.new(0.05, 0, 0.18, 0)
+    frame.Position = UDim2.new(0.05, 0, 0.25, 0)
     frame.BackgroundColor3 = Color3.fromRGB(18, 20, 24)
     frame.BorderSizePixel = 0
     frame.Active = true
@@ -218,7 +243,7 @@ local function buildControlUI()
     toggleBtn.Size = UDim2.new(1, -16, 0, 32)
     toggleBtn.Position = UDim2.new(0, 8, 0, 8)
     toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
-    toggleBtn.Text = "FISHINGINPUT 100%: ON"
+    toggleBtn.Text = "AUTO FISH 100%: ON"
     toggleBtn.TextColor3 = Color3.fromRGB(90, 255, 130)
     toggleBtn.Font = Enum.Font.GothamBold
     toggleBtn.TextSize = 11
@@ -230,7 +255,7 @@ local function buildControlUI()
     statusLbl.Size = UDim2.new(1, -16, 0, 22)
     statusLbl.Position = UDim2.new(0, 8, 0, 44)
     statusLbl.BackgroundTransparency = 1
-    statusLbl.Text = "Target: PlayerGui.fishinginput"
+    statusLbl.Text = "Mencari Click & Hold Bar..."
     statusLbl.TextColor3 = Color3.fromRGB(170, 175, 185)
     statusLbl.Font = Enum.Font.Gotham
     statusLbl.TextSize = 10
@@ -238,22 +263,24 @@ local function buildControlUI()
 
     task.spawn(function()
         while sg.Parent do
-            local found = getFishingInputGui()
-            if found then
-                local act = isFishingInputActive(found)
-                statusLbl.Text = act and "Status: Bar Dikunci 100%!" or "Status: Siap (" .. found.Name .. ")"
-                statusLbl.TextColor3 = act and Color3.fromRGB(100, 255, 150) or Color3.fromRGB(130, 210, 255)
+            local act, cont = isFishingActive()
+            if cont then
+                statusLbl.Text = "Terkunci: " .. cont:GetFullName():gsub("^Players%.[^%.]+%.PlayerGui%.", "")
+                statusLbl.TextColor3 = Color3.fromRGB(100, 255, 150)
+            elseif act then
+                statusLbl.Text = "CatchInput Aktif (Menunggu Bar)"
+                statusLbl.TextColor3 = Color3.fromRGB(130, 210, 255)
             else
-                statusLbl.Text = "Status: Menunggu fishinginput..."
-                statusLbl.TextColor3 = Color3.fromRGB(255, 190, 90)
+                statusLbl.Text = "Siap | Menunggu Gigitan..."
+                statusLbl.TextColor3 = Color3.fromRGB(200, 200, 210)
             end
-            task.wait(0.4)
+            task.wait(0.35)
         end
     end)
 
     toggleBtn.MouseButton1Click:Connect(function()
         isEnabled = not isEnabled
-        toggleBtn.Text = isEnabled and "FISHINGINPUT 100%: ON" or "FISHINGINPUT 100%: OFF"
+        toggleBtn.Text = isEnabled and "AUTO FISH 100%: ON" or "AUTO FISH 100%: OFF"
         toggleBtn.TextColor3 = isEnabled and Color3.fromRGB(90, 255, 130) or Color3.fromRGB(255, 90, 90)
     end)
 end
