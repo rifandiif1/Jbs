@@ -1,92 +1,98 @@
--- SproutClient.FishingPanel Smooth-Damped Needle Lock + Auto Perfect Cast + Unload (X)
--- Auto Perfect Cast (1.68s) + Kontroler Jarum Teredam (Zero-Bounce / Tidak Acak)
--- Zero Memory Tampering (100% Lolos Validasi Server & Bisa Dijual)
+-- SproutClient.FishingPanel Deep Inspector & Decompiler
+-- Mengekstrak kode sumber FishingPanel + merekam reaksi fisika asli saat tombol ditahan
+-- Dilengkapi tombol COPY & tombol CLOSE (X)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local VirtualInputManager = game:GetService("VirtualInputManager")
-local VirtualUser = game:GetService("VirtualUser")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
-local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
-local Camera = workspace.CurrentCamera
+local PlayerScripts = LocalPlayer:WaitForChild("PlayerScripts")
 
 local isUnloaded = false
-local isEnabled = true
-local autoCastOnEnd = true
-local isHolding = false
-local wasReeling = false
-local castScheduled = false
-local statusText = "Menunggu FishingPanel..."
-
--- Durasi Charge Perfect Cast (Sudah teruji pas)
-local chargeTargetDuration = 1.68
-local chargeHoldStart = 0
-
--- Variabel fisika jarum teredam
-local lastNeedleVal = nil
-local smoothedVel = 0
-local needleMovesRightOnHold = true
-local dirMismatchFrames = 0
+local reportResult = ""
+local outLabel = nil
 
 local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
 end
 
-local stepName = "Forge909_SmoothNeedle_" .. randomId()
 local uiScreenGui = nil
 
--- 1. Anti-AFK
-local idledConn
-idledConn = LocalPlayer.Idled:Connect(function()
-    if isUnloaded then return end
-    if isEnabled then
-        pcall(function()
-            VirtualUser:CaptureController()
-            VirtualUser:ClickButton2(Vector2.new())
-        end)
+-- 1. Ekstrak & Decompile SproutClient.FishingPanel + Cek Upvalue Real-Time
+local function runDeepDiagnostic()
+    local lines = { "=== DIAGNOSTIK SPROUTCLIENT.FISHINGPANEL ===" }
+
+    -- A. Cari ModuleScript / LocalScript FishingPanel di PlayerScripts
+    local sproutClient = PlayerScripts:FindFirstChild("SproutClient")
+    local fishingModule = sproutClient and sproutClient:FindFirstChild("FishingPanel", true)
+
+    if fishingModule then
+        table.insert(lines, "Module Ditemukan: " .. fishingModule:GetFullName() .. " (" .. fishingModule.ClassName .. ")")
+        if typeof(decompile) == "function" then
+            local ok, src = pcall(decompile, fishingModule)
+            if ok and type(src) == "string" and #src > 20 then
+                table.insert(lines, "\n--- HASIL DECOMPILE FISHINGPANEL ---")
+                table.insert(lines, src)
+                table.insert(lines, "--- AKHIR DECOMPILE ---\n")
+            else
+                table.insert(lines, "Decompile gagal/kosong: " .. tostring(src))
+            end
+        else
+            table.insert(lines, "Executor tidak mendukung fungsi decompile().")
+        end
+    else
+        table.insert(lines, "Module FishingPanel tidak ditemukan langsung di PlayerScripts.")
     end
-end)
 
--- 2. Input Tahan & Lepas Tunggal yang Bersih
-local function setHoldInput(shouldHold)
-    if isHolding == shouldHold then return end
-    isHolding = shouldHold
+    -- B. Baca Koneksi RenderStepped FishingPanel & Semua Upvalue Angka/Tabelnya
+    if typeof(getconnections) == "function" and typeof(debug.getupvalues) == "function" then
+        for _, conn in ipairs(getconnections(RunService.RenderStepped)) do
+            local fn = conn.Function
+            if fn and conn.Enabled and not isexecutorclosure(fn) then
+                local info = debug.getinfo(fn)
+                if info and info.source and string.find(info.source, "FishingPanel", 1, true) then
+                    table.insert(lines, "\n--- SNAPSHOT UPVALUES SAAT INI ---")
+                    local ok, upvals = pcall(debug.getupvalues, fn)
+                    if ok and type(upvals) == "table" then
+                        for idx, val in pairs(upvals) do
+                            local t = typeof(val)
+                            if t == "number" or t == "boolean" or t == "string" then
+                                table.insert(lines, string.format("[%d] (%s) = %s", idx, t, tostring(val)))
+                            elseif t == "Instance" then
+                                local extra = ""
+                                if val:IsA("GuiObject") then
+                                    extra = string.format(" | PosX:%.3f SizeX:%.3f Vis:%s", val.Position.X.Scale, val.Size.X.Scale, tostring(val.Visible))
+                                end
+                                table.insert(lines, string.format("[%d] (Instance:%s) = %s%s", idx, val.ClassName, val.Name, extra))
+                            elseif t == "table" then
+                                local sub = {}
+                                for k, v in pairs(val) do
+                                    if typeof(v) ~= "function" and typeof(v) ~= "table" then
+                                        table.insert(sub, tostring(k) .. "=" .. tostring(v))
+                                    end
+                                end
+                                if #sub > 0 then
+                                    table.insert(lines, string.format("[%d] (Table) = {%s}", idx, table.concat(sub, ", ")))
+                                end
+                            end
+                        end
+                    end
+                    break
+                end
+            end
+        end
+    end
 
-    local vp = Camera.ViewportSize
-    local cx, cy = vp.X * 0.5, vp.Y * 0.65
-
-    pcall(function()
-        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, shouldHold, game, 0)
-    end)
+    reportResult = table.concat(lines, "\n")
+    if outLabel then
+        outLabel.Text = string.sub(reportResult, 1, 3500) -- Preview di layar, lengkap saat di-COPY
+    end
 end
 
--- 3. Tombol Close (X) - Hentikan Semua Loop & Hapus GUI Tanpa Rejoin
-local function unloadScript()
-    if isUnloaded then return end
-    isUnloaded = true
-    isEnabled = false
-    setHoldInput(false)
-
-    pcall(function()
-        RunService:UnbindFromRenderStep(stepName)
-    end)
-    if idledConn then
-        pcall(function() idledConn:Disconnect() end)
-    end
-    if uiScreenGui then
-        pcall(function() uiScreenGui:Destroy() end)
-    end
-end
-
--- 4. Baca Telemetri Read-Only dari SproutClient.FishingPanel
-local function readCleanTelemetry()
-    if typeof(getconnections) ~= "function" or typeof(debug.getupvalues) ~= "function" then
-        return "err", nil, nil, 0, nil
-    end
-
+-- 2. Rekam Perubahan Upvalue & UI Saat Kamu Menahan Tombol Manual (1.5 Detik)
+local function recordManualHoldPhysics()
     local activeFn = nil
     for _, conn in ipairs(getconnections(RunService.RenderStepped)) do
         local fn = conn.Function
@@ -100,178 +106,43 @@ local function readCleanTelemetry()
     end
 
     if not activeFn then
-        return "disconnected", nil, nil, 0, nil
-    end
-
-    local ok, upvals = pcall(debug.getupvalues, activeFn)
-    if not ok or type(upvals) ~= "table" then
-        return "disconnected", nil, nil, 0, nil
-    end
-
-    local stateTable = nil
-    local sessionTable = nil
-    local zoneInst = nil
-    local needleInst = nil
-    local upvalNeedleNum = nil
-
-    for idx, val in pairs(upvals) do
-        if type(val) == "table" then
-            if val.fish ~= nil and val.progress ~= nil then
-                stateTable = val
-            elseif val.phase ~= nil then
-                sessionTable = val
-            end
-        elseif typeof(val) == "Instance" then
-            if val.Name == "ReelZone" then
-                zoneInst = val
-            elseif val.Name == "FishNeedle" then
-                needleInst = val
-            end
-        elseif idx == 13 and type(val) == "number" and val >= 0 and val <= 1 then
-            upvalNeedleNum = val
-        end
-    end
-
-    local phase = sessionTable and tostring(sessionTable.phase) or "idle"
-    local prog = stateTable and tonumber(stateTable.progress) or 0
-
-    if needleInst and needleInst.Parent and needleInst.Visible then
-        phase = "reel"
-    end
-
-    return phase, needleInst, zoneInst, prog, stateTable, upvalNeedleNum
-end
-
--- 5. Mulai Siklus Lempar Kail
-local function startCastCycle()
-    if isUnloaded or not isEnabled then return end
-    chargeHoldStart = tick()
-    setHoldInput(true)
-end
-
--- 6. Loop Utama RenderStepped (Smooth-Damped Control)
-RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(dt)
-    if isUnloaded then return end
-    if not isEnabled then
-        setHoldInput(false)
-        lastNeedleVal = nil
-        smoothedVel = 0
-        statusText = "OFF"
+        reportResult = "Mulai memancing dulu sampai bar muncul, lalu tekan REKAM FISIKA!"
+        if outLabel then outLabel.Text = reportResult end
         return
     end
 
-    local phase, needleInst, zoneInst, prog, stateTable, upvalNeedleNum = readCleanTelemetry()
+    local logs = { "=== REKAMAN FISIKA MANUAL (1.5 DETIK) ===" }
+    table.insert(logs, "TEKAN & TAHAN LAYAR SEKARANG SELAMA 1 DETIK!")
+    if outLabel then outLabel.Text = table.concat(logs, "\n") end
 
-    -- A. FASE CHARGE -> Auto Perfect Cast (1.68s)
-    if phase == "charge" or (isHolding and phase ~= "reel" and chargeHoldStart > 0) then
-        if chargeHoldStart == 0 then
-            chargeHoldStart = tick()
-        end
-
-        local elapsed = tick() - chargeHoldStart
-        local pct = math.clamp(elapsed / chargeTargetDuration, 0, 1)
-
-        if elapsed >= chargeTargetDuration then
-            setHoldInput(false)
-            chargeHoldStart = 0
-            statusText = string.format("PERFECT CAST! (%.2fs)", chargeTargetDuration)
-        else
-            setHoldInput(true)
-            statusText = string.format("CHARGING: %d%% (%.2fs)", math.floor(pct * 100), elapsed)
-        end
-        wasReeling = false
-        return
-    else
-        chargeHoldStart = 0
-    end
-
-    -- B. FASE REEL -> Kendalikan Jarum dengan Redaman Kecepatan & Deadzone Tengah Kotak
-    local isReelingNow = (phase == "reel")
-    if isReelingNow then
-        local needlePos = nil
-        local zonePos = nil
-        local zoneHalfWidth = 0.14
-
-        if needleInst and zoneInst and needleInst:IsA("GuiObject") and zoneInst:IsA("GuiObject") then
-            needlePos = needleInst.Position.X.Scale + (needleInst.Size.X.Scale * (0.5 - needleInst.AnchorPoint.X))
-            zonePos = zoneInst.Position.X.Scale + (zoneInst.Size.X.Scale * (0.5 - zoneInst.AnchorPoint.X))
-            if zoneInst.Size.X.Scale > 0.05 then
-                zoneHalfWidth = zoneInst.Size.X.Scale * 0.5
-            end
-        elseif stateTable and stateTable.fish then
-            zonePos = tonumber(stateTable.fish) or 0.5
-            needlePos = upvalNeedleNum or lastNeedleVal or 0.5
-            if stateTable.width0 then
-                zoneHalfWidth = tonumber(stateTable.width0) * 0.5
-            end
-        end
-
-        if needlePos and zonePos then
-            -- Hitung kecepatan yang dihaluskan (Low-pass filter agar tidak kaget saat ganti frame)
-            if lastNeedleVal and dt > 0 then
-                local rawVel = (needlePos - lastNeedleVal) / dt
-                smoothedVel = (smoothedVel * 0.55) + (rawVel * 0.45)
-
-                -- Kalibrasi arah gerak jarum saat ditahan
-                if isHolding and math.abs(rawVel) > 0.08 then
-                    if (needleMovesRightOnHold and rawVel < -0.08) or (not needleMovesRightOnHold and rawVel > 0.08) then
-                        dirMismatchFrames = dirMismatchFrames + 1
-                        if dirMismatchFrames >= 4 then
-                            needleMovesRightOnHold = not needleMovesRightOnHold
-                            dirMismatchFrames = 0
-                        end
-                    else
-                        dirMismatchFrames = 0
+    for i = 1, 15 do
+        task.wait(0.1)
+        if isUnloaded then return end
+        local ok, upvals = pcall(debug.getupvalues, activeFn)
+        if ok and type(upvals) == "table" then
+            local needlePos, zonePos, fishVal, progVal, insideVal = "?", "?", "?", "?", "?"
+            for _, val in pairs(upvals) do
+                if typeof(val) == "Instance" then
+                    if val.Name == "FishNeedle" then
+                        needlePos = string.format("%.3f", val.Position.X.Scale)
+                    elseif val.Name == "ReelZone" then
+                        zonePos = string.format("%.3f", val.Position.X.Scale)
                     end
+                elseif type(val) == "table" and val.fish ~= nil then
+                    fishVal = string.format("%.3f", tonumber(val.fish) or 0)
+                    progVal = string.format("%.2f", tonumber(val.progress) or 0)
+                    insideVal = tostring(val.inside)
                 end
             end
-            lastNeedleVal = needlePos
-
-            -- Prediksi posisi singkat (0.045s) + Deadzone (25% dari setengah lebar kotak) agar tidak memantul liar
-            local predictedPos = needlePos + (smoothedVel * 0.045)
-            local distToCenter = zonePos - predictedPos
-            local deadzone = zoneHalfWidth * 0.25
-
-            if math.abs(distToCenter) > deadzone then
-                if needleMovesRightOnHold then
-                    setHoldInput(distToCenter > 0)
-                else
-                    setHoldInput(distToCenter < 0)
-                end
-            end
-
-            local insideZone = stateTable and stateTable.inside
-            statusText = string.format("REEL %d%% | %s | N:%.2f Z:%.2f", math.floor(prog * 100), insideZone and "IN" or "OUT", needlePos, zonePos)
-        else
-            setHoldInput(true)
-            statusText = string.format("REEL %d%% | Mencari Bar...", math.floor(prog * 100))
+            table.insert(logs, string.format("t=%.1fs | NeedleX:%s | ZoneX:%s | fish:%s | inside:%s | prog:%s", i * 0.1, needlePos, zonePos, fishVal, insideVal, progVal))
         end
-    else
-        lastNeedleVal = nil
-        smoothedVel = 0
-        dirMismatchFrames = 0
-        if isHolding then
-            setHoldInput(false)
-        end
-        statusText = string.format("Siap (Phase: %s)", phase)
     end
 
-    -- C. Setelah tangkapan selesai -> tunggu 1.35 detik lalu mulai Perfect Charge berikutnya
-    if wasReeling and not isReelingNow and autoCastOnEnd and not castScheduled then
-        castScheduled = true
-        task.spawn(function()
-            task.wait(1.35)
-            if not isUnloaded and isEnabled and autoCastOnEnd then
-                startCastCycle()
-            end
-            castScheduled = false
-        end)
-    end
+    reportResult = table.concat(logs, "\n")
+    if outLabel then outLabel.Text = reportResult end
+end
 
-    wasReeling = isReelingNow
-end)
-
--- 7. Panel Kontrol Mini + Tuning Charge (+/-) + Close (X) di gethui()
+-- 3. UI Panel Diagnostik dengan Tombol Close (X)
 local function buildUI()
     local parentTarget = CoreGui
     if typeof(gethui) == "function" then
@@ -286,138 +157,106 @@ local function buildUI()
 
     local frame = Instance.new("Frame")
     frame.Name = randomId()
-    frame.Size = UDim2.new(0, 265, 0, 108)
-    frame.Position = UDim2.new(0.05, 0, 0.25, 0)
-    frame.BackgroundColor3 = Color3.fromRGB(18, 20, 24)
+    frame.Size = UDim2.new(0, 340, 0, 230)
+    frame.Position = UDim2.new(0.05, 0, 0.2, 0)
+    frame.BackgroundColor3 = Color3.fromRGB(16, 18, 22)
     frame.BorderSizePixel = 0
     frame.Active = true
     frame.Draggable = true
     frame.Parent = uiScreenGui
     Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
 
-    local toggleBtn = Instance.new("TextButton")
-    toggleBtn.Name = randomId()
-    toggleBtn.Size = UDim2.new(0, 136, 0, 28)
-    toggleBtn.Position = UDim2.new(0, 8, 0, 8)
-    toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
-    toggleBtn.Text = "AUTO FISH: ON"
-    toggleBtn.TextColor3 = Color3.fromRGB(90, 255, 130)
-    toggleBtn.Font = Enum.Font.GothamBold
-    toggleBtn.TextSize = 11
-    toggleBtn.Parent = frame
-    Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
+    local decompBtn = Instance.new("TextButton")
+    decompBtn.Name = randomId()
+    decompBtn.Size = UDim2.new(0, 105, 0, 28)
+    decompBtn.Position = UDim2.new(0, 8, 0, 8)
+    decompBtn.BackgroundColor3 = Color3.fromRGB(35, 110, 65)
+    decompBtn.Text = "1. DECOMPILE"
+    decompBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    decompBtn.Font = Enum.Font.GothamBold
+    decompBtn.TextSize = 10
+    decompBtn.Parent = frame
+    Instance.new("UICorner", decompBtn).CornerRadius = UDim.new(0, 6)
 
-    local castNowBtn = Instance.new("TextButton")
-    castNowBtn.Name = randomId()
-    castNowBtn.Size = UDim2.new(0, 74, 0, 28)
-    castNowBtn.Position = UDim2.new(0, 149, 0, 8)
-    castNowBtn.BackgroundColor3 = Color3.fromRGB(40, 85, 130)
-    castNowBtn.Text = "CAST"
-    castNowBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    castNowBtn.Font = Enum.Font.GothamBold
-    castNowBtn.TextSize = 10
-    castNowBtn.Parent = frame
-    Instance.new("UICorner", castNowBtn).CornerRadius = UDim.new(0, 6)
+    local physBtn = Instance.new("TextButton")
+    physBtn.Name = randomId()
+    physBtn.Size = UDim2.new(0, 105, 0, 28)
+    physBtn.Position = UDim2.new(0, 118, 0, 8)
+    physBtn.BackgroundColor3 = Color3.fromRGB(130, 85, 30)
+    physBtn.Text = "2. REKAM FISIKA"
+    physBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    physBtn.Font = Enum.Font.GothamBold
+    physBtn.TextSize = 10
+    physBtn.Parent = frame
+    Instance.new("UICorner", physBtn).CornerRadius = UDim.new(0, 6)
+
+    local copyBtn = Instance.new("TextButton")
+    copyBtn.Name = randomId()
+    copyBtn.Size = UDim2.new(0, 65, 0, 28)
+    copyBtn.Position = UDim2.new(0, 228, 0, 8)
+    copyBtn.BackgroundColor3 = Color3.fromRGB(40, 80, 125)
+    copyBtn.Text = "COPY"
+    copyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    copyBtn.Font = Enum.Font.GothamBold
+    copyBtn.TextSize = 10
+    copyBtn.Parent = frame
+    Instance.new("UICorner", copyBtn).CornerRadius = UDim.new(0, 6)
 
     local closeBtn = Instance.new("TextButton")
     closeBtn.Name = randomId()
-    closeBtn.Size = UDim2.new(0, 28, 0, 28)
-    closeBtn.Position = UDim2.new(1, -36, 0, 8)
+    closeBtn.Size = UDim2.new(0, 32, 0, 28)
+    closeBtn.Position = UDim2.new(1, -40, 0, 8)
     closeBtn.BackgroundColor3 = Color3.fromRGB(145, 45, 45)
     closeBtn.Text = "X"
     closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
     closeBtn.Font = Enum.Font.GothamBold
-    closeBtn.TextSize = 12
+    closeBtn.TextSize = 11
     closeBtn.Parent = frame
     Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
 
-    local chargeLbl = Instance.new("TextLabel")
-    chargeLbl.Name = randomId()
-    chargeLbl.Size = UDim2.new(0, 165, 0, 24)
-    chargeLbl.Position = UDim2.new(0, 8, 0, 42)
-    chargeLbl.BackgroundTransparency = 1
-    chargeLbl.Text = string.format("Charge Time: %.2fs", chargeTargetDuration)
-    chargeLbl.TextColor3 = Color3.fromRGB(220, 225, 235)
-    chargeLbl.Font = Enum.Font.Gotham
-    chargeLbl.TextSize = 10
-    chargeLbl.TextXAlignment = Enum.TextXAlignment.Left
-    chargeLbl.Parent = frame
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Name = randomId()
+    scroll.Size = UDim2.new(1, -16, 1, -46)
+    scroll.Position = UDim2.new(0, 8, 0, 40)
+    scroll.BackgroundColor3 = Color3.fromRGB(10, 11, 14)
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 4
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.Parent = frame
+    Instance.new("UICorner", scroll).CornerRadius = UDim.new(0, 6)
 
-    local minusBtn = Instance.new("TextButton")
-    minusBtn.Name = randomId()
-    minusBtn.Size = UDim2.new(0, 36, 0, 22)
-    minusBtn.Position = UDim2.new(1, -82, 0, 43)
-    minusBtn.BackgroundColor3 = Color3.fromRGB(45, 48, 56)
-    minusBtn.Text = "-0.1"
-    minusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    minusBtn.Font = Enum.Font.GothamBold
-    minusBtn.TextSize = 10
-    minusBtn.Parent = frame
-    Instance.new("UICorner", minusBtn).CornerRadius = UDim.new(0, 5)
+    outLabel = Instance.new("TextLabel")
+    outLabel.Name = randomId()
+    outLabel.Size = UDim2.new(1, -10, 0, 0)
+    outLabel.AutomaticSize = Enum.AutomaticSize.Y
+    outLabel.Position = UDim2.new(0, 5, 0, 4)
+    outLabel.BackgroundTransparency = 1
+    outLabel.Text = "Klik '1. DECOMPILE' untuk ambil kode FishingPanel, atau mulai memancing lalu klik '2. REKAM FISIKA'."
+    outLabel.TextColor3 = Color3.fromRGB(215, 225, 235)
+    outLabel.Font = Enum.Font.Code
+    outLabel.TextSize = 10
+    outLabel.TextWrapped = true
+    outLabel.TextXAlignment = Enum.TextXAlignment.Left
+    outLabel.Parent = scroll
 
-    local plusBtn = Instance.new("TextButton")
-    plusBtn.Name = randomId()
-    plusBtn.Size = UDim2.new(0, 36, 0, 22)
-    plusBtn.Position = UDim2.new(1, -42, 0, 43)
-    plusBtn.BackgroundColor3 = Color3.fromRGB(45, 48, 56)
-    plusBtn.Text = "+0.1"
-    plusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    plusBtn.Font = Enum.Font.GothamBold
-    plusBtn.TextSize = 10
-    plusBtn.Parent = frame
-    Instance.new("UICorner", plusBtn).CornerRadius = UDim.new(0, 5)
-
-    local statusLbl = Instance.new("TextLabel")
-    statusLbl.Name = randomId()
-    statusLbl.Size = UDim2.new(1, -16, 0, 28)
-    statusLbl.Position = UDim2.new(0, 8, 0, 72)
-    statusLbl.BackgroundTransparency = 1
-    statusLbl.Text = statusText
-    statusLbl.TextColor3 = Color3.fromRGB(185, 195, 210)
-    statusLbl.Font = Enum.Font.Code
-    statusLbl.TextSize = 10
-    statusLbl.TextWrapped = true
-    statusLbl.TextXAlignment = Enum.TextXAlignment.Left
-    statusLbl.Parent = frame
-
-    task.spawn(function()
-        while not isUnloaded and uiScreenGui and uiScreenGui.Parent do
-            statusLbl.Text = statusText
-            if string.find(statusText, "REEL", 1, true) then
-                statusLbl.TextColor3 = Color3.fromRGB(100, 255, 150)
-            elseif string.find(statusText, "CHARGING", 1, true) or string.find(statusText, "PERFECT", 1, true) then
-                statusLbl.TextColor3 = Color3.fromRGB(255, 220, 95)
-            else
-                statusLbl.TextColor3 = Color3.fromRGB(185, 195, 210)
-            end
-            task.wait(0.12)
+    decompBtn.MouseButton1Click:Connect(runDeepDiagnostic)
+    physBtn.MouseButton1Click:Connect(function()
+        task.spawn(recordManualHoldPhysics)
+    end)
+    copyBtn.MouseButton1Click:Connect(function()
+        if typeof(setclipboard) == "function" then
+            setclipboard(reportResult)
+            copyBtn.Text = "OK!"
+            task.delay(1.2, function()
+                if copyBtn and copyBtn.Parent then copyBtn.Text = "COPY" end
+            end)
         end
     end)
-
-    minusBtn.MouseButton1Click:Connect(function()
-        chargeTargetDuration = math.max(0.3, chargeTargetDuration - 0.1)
-        chargeLbl.Text = string.format("Charge Time: %.2fs", chargeTargetDuration)
+    closeBtn.MouseButton1Click:Connect(function()
+        isUnloaded = true
+        if uiScreenGui then uiScreenGui:Destroy() end
     end)
-
-    plusBtn.MouseButton1Click:Connect(function()
-        chargeTargetDuration = math.min(4.0, chargeTargetDuration + 0.1)
-        chargeLbl.Text = string.format("Charge Time: %.2fs", chargeTargetDuration)
-    end)
-
-    toggleBtn.MouseButton1Click:Connect(function()
-        isEnabled = not isEnabled
-        if not isEnabled then setHoldInput(false) end
-        toggleBtn.Text = isEnabled and "AUTO FISH: ON" or "AUTO FISH: OFF"
-        toggleBtn.TextColor3 = isEnabled and Color3.fromRGB(90, 255, 130) or Color3.fromRGB(255, 90, 90)
-    end)
-
-    castNowBtn.MouseButton1Click:Connect(function()
-        if isEnabled then
-            startCastCycle()
-        end
-    end)
-
-    closeBtn.MouseButton1Click:Connect(unloadScript)
 end
 
 buildUI()
