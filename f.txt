@@ -1,268 +1,172 @@
--- Predictive PD Needle-Lock Tracker (Zero Overshoot + Auto Direction) + 1x CatchInput Cast
--- Target: SproutHud.Frame.Dialogs.TextButton.ReelPanel & FishingInput.CatchInput
+-- Active Minigame Script & Upvalue Locator (via RunService Connections)
+-- Menemukan lokasi pasti LocalScript/ModuleScript yang menggerakkan ReelPanel
 
-local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local VirtualInputManager = game:GetService("VirtualInputManager")
-local VirtualUser = game:GetService("VirtualUser")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 
-local LocalPlayer = Players.LocalPlayer
-local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
-local Camera = workspace.CurrentCamera
-
-local isEnabled = true
-local autoCastOnEnd = true
-local isHolding = false
-local wasMinigameActive = false
-local tapScheduled = false
-
--- Variabel pelacak kecepatan & kalibrasi arah otomatis
-local lastNeedleX = nil
-local holdMovesRight = true -- Default: Hold = Kanan, Release = Kiri
-local wrongDirectionFrames = 0
+local reportText = ""
+local outLabel = nil
 
 local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
 end
 
--- 1. Anti-AFK
-LocalPlayer.Idled:Connect(function()
-    if isEnabled then
-        pcall(function()
-            VirtualUser:CaptureController()
-            VirtualUser:ClickButton2(Vector2.new())
-        end)
-    end
-end)
-
--- 2. Simulasi Hold / Release Bersih ke CatchInput & Layar
-local function setHoldState(shouldHold)
-    if isHolding == shouldHold then return end
-    isHolding = shouldHold
-
-    local vp = Camera.ViewportSize
-    local cx, cy = vp.X * 0.72, vp.Y * 0.65
-
-    pcall(function()
-        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, shouldHold, game, 0)
-    end)
-
-    -- Cadangan Touch untuk Android / Mobile Executor
-    pcall(function()
-        VirtualInputManager:SendTouchEvent(1, shouldHold and 0 or 2, cx, cy)
-    end)
-end
-
--- 3. Ambil ReelPanel
-local function getReelPanel()
-    local sproutHud = PlayerGui:FindFirstChild("SproutHud")
-    if not sproutHud or not sproutHud.Enabled then return nil end
-
-    local direct = sproutHud:FindFirstChild("Frame")
-        and sproutHud.Frame:FindFirstChild("Dialogs")
-        and sproutHud.Frame.Dialogs:FindFirstChild("TextButton")
-        and sproutHud.Frame.Dialogs.TextButton:FindFirstChild("ReelPanel")
-
-    local panel = direct or sproutHud:FindFirstChild("ReelPanel", true)
-    if panel and panel:IsA("GuiObject") and panel.Visible then
-        local curr = panel.Parent
-        while curr and curr ~= sproutHud do
-            if curr:IsA("GuiObject") and not curr.Visible then
-                return nil
-            end
-            curr = curr.Parent
-        end
-        return panel
-    end
-    return nil
-end
-
--- 4. Deteksi Jarum (|) & Zona Target di dalam ReelPanel
-local function getNeedleAndZone(reelPanel)
-    local needle = nil
-    local goldZone = nil
-
-    for _, desc in ipairs(reelPanel:GetDescendants()) do
-        if desc:IsA("GuiObject") and desc.Visible and desc.Parent and desc.Parent:IsA("GuiObject") then
-            local dSize = desc.AbsoluteSize
-            local pSize = desc.Parent.AbsoluteSize
-
-            if dSize.X >= 1 and dSize.X <= 14 and dSize.Y >= 18 and dSize.Y <= 90 then
-                needle = desc
-            elseif dSize.X >= 20 and dSize.X < (pSize.X * 0.88) and dSize.Y >= 16 and dSize.Y <= 90 and pSize.X > 150 then
-                goldZone = desc
-            end
-        end
-    end
-
-    return needle, goldZone
-end
-
--- 5. Klik 1x untuk Lempar Kail Berikutnya
-local function executeSingleCast()
-    local vp = Camera.ViewportSize
-    local cx, cy = vp.X * 0.72, vp.Y * 0.65
-
-    pcall(function()
-        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
-        task.wait(0.07)
-        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
-    end)
-
-    pcall(function()
-        VirtualInputManager:SendTouchEvent(1, 0, cx, cy)
-        task.wait(0.07)
-        VirtualInputManager:SendTouchEvent(1, 2, cx, cy)
-    end)
-
-    local char = LocalPlayer.Character
-    local tool = char and char:FindFirstChildOfClass("Tool")
-    if tool then
-        pcall(function() tool:Activate() end)
-    end
-end
-
--- 6. Loop Predictive PD Control di RenderStepped
-local stepName = "Forge909_PD_" .. randomId()
-RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value + 5, function(dt)
-    if not isEnabled then
-        setHoldState(false)
-        lastNeedleX = nil
+local function scanActiveFishingScripts()
+    if typeof(getconnections) ~= "function" then
+        reportText = "Executor tidak mendukung getconnections()."
+        if outLabel then outLabel.Text = reportText end
         return
     end
 
-    local reelPanel = getReelPanel()
-    local isActive = (reelPanel ~= nil)
+    local lines = { "=== HASIL LACAK SCRIPT MINIGAME ===" }
+    local foundCount = 0
 
-    if isActive and reelPanel then
-        local needle, goldZone = getNeedleAndZone(reelPanel)
-        if needle and goldZone then
-            local needleX = needle.AbsolutePosition.X + (needle.AbsoluteSize.X * 0.5)
-            local zoneX = goldZone.AbsolutePosition.X + (goldZone.AbsoluteSize.X * 0.5)
+    local signals = {
+        { name = "RenderStepped", sig = RunService.RenderStepped },
+        { name = "Heartbeat", sig = RunService.Heartbeat },
+        { name = "Stepped", sig = RunService.Stepped }
+    }
 
-            -- Hitung kecepatan aktual jarum (pixel per detik)
-            local velocity = 0
-            if lastNeedleX and dt > 0 then
-                velocity = (needleX - lastNeedleX) / dt
+    for _, item in ipairs(signals) do
+        for _, conn in ipairs(getconnections(item.sig)) do
+            local fn = conn.Function
+            if fn and conn.Enabled and not isexecutorclosure(fn) then
+                local info = debug.getinfo(fn)
+                local src = info and info.source or "Unknown"
+                local lowSrc = string.lower(src)
 
-                -- Kalibrasi otomatis: jika ditahan tapi jarum malah bergerak ke kiri terus, balik arah!
-                if isHolding and velocity < -40 then
-                    wrongDirectionFrames = wrongDirectionFrames + 1
-                    if wrongDirectionFrames >= 6 then
-                        holdMovesRight = not holdMovesRight
-                        wrongDirectionFrames = 0
+                -- Saring fungsi yang berasal dari modul Fishing, Sprout, Hud, Reel, atau PlayerScripts
+                if string.find(lowSrc, "fish") or string.find(lowSrc, "reel") or string.find(lowSrc, "sprout")
+                    or string.find(lowSrc, "hud") or string.find(lowSrc, "catch") or string.find(lowSrc, "minigame")
+                    or string.find(lowSrc, "playerscripts") then
+
+                    foundCount = foundCount + 1
+                    table.insert(lines, string.format("\n[%d] Signal: %s (Baris %s)", foundCount, item.name, tostring(info.currentline)))
+                    table.insert(lines, "Lokasi Script: " .. src)
+
+                    -- Baca isi upvalue di dalam fungsi tersebut untuk melihat variabel zona/progres
+                    if typeof(debug.getupvalues) == "function" then
+                        local ok, upvals = pcall(debug.getupvalues, fn)
+                        if ok and type(upvals) == "table" then
+                            local uvList = {}
+                            for idx, val in pairs(upvals) do
+                                local t = typeof(val)
+                                if t == "boolean" or t == "number" or t == "string" or t == "Instance" then
+                                    local vStr = (t == "Instance") and val.Name or tostring(val)
+                                    table.insert(uvList, string.format("[%s]=%s (%s)", tostring(idx), vStr, t))
+                                elseif t == "table" then
+                                    local keys = {}
+                                    local c = 0
+                                    for k, v in pairs(val) do
+                                        c = c + 1
+                                        if c <= 6 then
+                                            table.insert(keys, tostring(k) .. ":" .. tostring(v))
+                                        end
+                                    end
+                                    table.insert(uvList, string.format("[%s]=Table{%s}", tostring(idx), table.concat(keys, ", ")))
+                                end
+                            end
+                            if #uvList > 0 then
+                                table.insert(lines, "Upvalues: " .. table.concat(uvList, " | "))
+                            end
+                        end
                     end
-                elseif isHolding and velocity > 40 then
-                    wrongDirectionFrames = 0
                 end
             end
-            lastNeedleX = needleX
-
-            -- Prediksi posisi jarum 0.085 detik ke depan untuk mengerem momentum sebelum meleset
-            local predictedNeedleX = needleX + (velocity * 0.085)
-            local errorDist = zoneX - predictedNeedleX
-
-            if holdMovesRight then
-                -- Hold menggerakkan jarum ke kanan (+X)
-                setHoldState(errorDist > 0)
-            else
-                -- Hold menggerakkan jarum ke kiri (-X)
-                setHoldState(errorDist < 0)
-            end
-        else
-            lastNeedleX = nil
-            setHoldState(true)
         end
-    else
-        lastNeedleX = nil
-        wrongDirectionFrames = 0
-        setHoldState(false)
     end
 
-    -- Lempar ulang 1x setelah minigame berakhir
-    if wasMinigameActive and not isActive and autoCastOnEnd and not tapScheduled then
-        tapScheduled = true
-        task.spawn(function()
-            task.wait(1.1)
-            if isEnabled and autoCastOnEnd then
-                executeSingleCast()
-            end
-            tapScheduled = false
-        end)
+    if foundCount == 0 then
+        table.insert(lines, "\nBelum ada koneksi minigame terdeteksi. Tekan SCAN ulang SAAT bar 'Click & Hold Anywhere!' sedang muncul di layar!")
     end
 
-    wasMinigameActive = isActive
-end)
-
--- 7. Panel Kontrol Mini (gethui)
-local function buildUI()
-    local parentTarget = CoreGui
-    if typeof(gethui) == "function" then
-        pcall(function() parentTarget = gethui() end)
+    reportText = table.concat(lines, "\n")
+    if outLabel then
+        outLabel.Text = reportText
     end
-
-    local sg = Instance.new("ScreenGui")
-    sg.Name = randomId()
-    sg.ResetOnSpawn = false
-    sg.DisplayOrder = 999999
-    sg.Parent = parentTarget
-
-    local frame = Instance.new("Frame")
-    frame.Name = randomId()
-    frame.Size = UDim2.new(0, 225, 0, 74)
-    frame.Position = UDim2.new(0.05, 0, 0.25, 0)
-    frame.BackgroundColor3 = Color3.fromRGB(18, 20, 24)
-    frame.BorderSizePixel = 0
-    frame.Active = true
-    frame.Draggable = true
-    frame.Parent = sg
-    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
-
-    local toggleBtn = Instance.new("TextButton")
-    toggleBtn.Name = randomId()
-    toggleBtn.Size = UDim2.new(1, -16, 0, 32)
-    toggleBtn.Position = UDim2.new(0, 8, 0, 8)
-    toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
-    toggleBtn.Text = "PD NEEDLE LOCK: ON"
-    toggleBtn.TextColor3 = Color3.fromRGB(90, 255, 130)
-    toggleBtn.Font = Enum.Font.GothamBold
-    toggleBtn.TextSize = 11
-    toggleBtn.Parent = frame
-    Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
-
-    local statusLbl = Instance.new("TextLabel")
-    statusLbl.Name = randomId()
-    statusLbl.Size = UDim2.new(1, -16, 0, 22)
-    statusLbl.Position = UDim2.new(0, 8, 0, 44)
-    statusLbl.BackgroundTransparency = 1
-    statusLbl.Text = "Status: Siap"
-    statusLbl.TextColor3 = Color3.fromRGB(170, 175, 185)
-    statusLbl.Font = Enum.Font.Gotham
-    statusLbl.TextSize = 10
-    statusLbl.Parent = frame
-
-    task.spawn(function()
-        while sg.Parent do
-            local rp = getReelPanel()
-            if rp then
-                statusLbl.Text = (isHolding and "LOCKING [HOLD]" or "LOCKING [RELEASE]") .. (holdMovesRight and " (R)" or " (L)")
-                statusLbl.TextColor3 = Color3.fromRGB(100, 255, 150)
-            else
-                statusLbl.Text = "Menunggu Gigitan Ikan..."
-                statusLbl.TextColor3 = Color3.fromRGB(185, 195, 210)
-            end
-            task.wait(0.2)
-        end
-    end)
-
-    toggleBtn.MouseButton1Click:Connect(function()
-        isEnabled = not isEnabled
-        if not isEnabled then setHoldState(false) end
-        toggleBtn.Text = isEnabled and "PD NEEDLE LOCK: ON" or "PD NEEDLE LOCK: OFF"
-        toggleBtn.TextColor3 = isEnabled and Color3.fromRGB(90, 255, 130) or Color3.fromRGB(255, 90, 90)
-    end)
 end
 
-buildUI()
+-- Bangun UI Panel Kecil di gethui()
+local parentTarget = CoreGui
+if typeof(gethui) == "function" then
+    pcall(function() parentTarget = gethui() end)
+end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = randomId()
+sg.ResetOnSpawn = false
+sg.DisplayOrder = 999999
+sg.Parent = parentTarget
+
+local main = Instance.new("Frame")
+main.Name = randomId()
+main.Size = UDim2.new(0, 340, 0, 230)
+main.Position = UDim2.new(0.05, 0, 0.2, 0)
+main.BackgroundColor3 = Color3.fromRGB(16, 18, 22)
+main.BorderSizePixel = 0
+main.Active = true
+main.Draggable = true
+main.Parent = sg
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
+
+local scanBtn = Instance.new("TextButton")
+scanBtn.Name = randomId()
+scanBtn.Size = UDim2.new(0.48, -6, 0, 28)
+scanBtn.Position = UDim2.new(0, 8, 0, 8)
+scanBtn.BackgroundColor3 = Color3.fromRGB(35, 115, 65)
+scanBtn.Text = "1. SCAN SCRIPT AKTIF"
+scanBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+scanBtn.Font = Enum.Font.GothamBold
+scanBtn.TextSize = 10
+scanBtn.Parent = main
+Instance.new("UICorner", scanBtn).CornerRadius = UDim.new(0, 6)
+
+local copyBtn = Instance.new("TextButton")
+copyBtn.Name = randomId()
+copyBtn.Size = UDim2.new(0.48, -6, 0, 28)
+copyBtn.Position = UDim2.new(0.52, 0, 0, 8)
+copyBtn.BackgroundColor3 = Color3.fromRGB(40, 80, 125)
+copyBtn.Text = "2. COPY HASIL"
+copyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+copyBtn.Font = Enum.Font.GothamBold
+copyBtn.TextSize = 10
+copyBtn.Parent = main
+Instance.new("UICorner", copyBtn).CornerRadius = UDim.new(0, 6)
+
+local scroll = Instance.new("ScrollingFrame")
+scroll.Name = randomId()
+scroll.Size = UDim2.new(1, -16, 1, -46)
+scroll.Position = UDim2.new(0, 8, 0, 40)
+scroll.BackgroundColor3 = Color3.fromRGB(10, 11, 14)
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 4
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+scroll.Parent = main
+Instance.new("UICorner", scroll).CornerRadius = UDim.new(0, 6)
+
+outLabel = Instance.new("TextLabel")
+outLabel.Name = randomId()
+outLabel.Size = UDim2.new(1, -10, 0, 0)
+outLabel.AutomaticSize = Enum.AutomaticSize.Y
+outLabel.Position = UDim2.new(0, 5, 0, 4)
+outLabel.BackgroundTransparency = 1
+outLabel.Text = "Klik '1. SCAN SCRIPT AKTIF' saat minigame memancing sedang muncul..."
+outLabel.TextColor3 = Color3.fromRGB(210, 220, 230)
+outLabel.Font = Enum.Font.Code
+outLabel.TextSize = 10
+outLabel.TextWrapped = true
+outLabel.TextXAlignment = Enum.TextXAlignment.Left
+outLabel.Parent = scroll
+
+scanBtn.MouseButton1Click:Connect(scanActiveFishingScripts)
+copyBtn.MouseButton1Click:Connect(function()
+    if typeof(setclipboard) == "function" then
+        setclipboard(reportText)
+        copyBtn.Text = "COPIED!"
+        task.delay(1.2, function()
+            if copyBtn and copyBtn.Parent then copyBtn.Text = "2. COPY HASIL" end
+        end)
+    end
+end)
