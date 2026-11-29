@@ -1,4 +1,4 @@
--- ReelPanel Needle Tracker (Clean Input Simulation + Correct Direction)
+-- Predictive PD Needle-Lock Tracker (Zero Overshoot + Auto Direction) + 1x CatchInput Cast
 -- Target: SproutHud.Frame.Dialogs.TextButton.ReelPanel & FishingInput.CatchInput
 
 local Players = game:GetService("Players")
@@ -18,6 +18,11 @@ local isHolding = false
 local wasMinigameActive = false
 local tapScheduled = false
 
+-- Variabel pelacak kecepatan & kalibrasi arah otomatis
+local lastNeedleX = nil
+local holdMovesRight = true -- Default: Hold = Kanan, Release = Kiri
+local wrongDirectionFrames = 0
+
 local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
 end
@@ -32,17 +37,21 @@ LocalPlayer.Idled:Connect(function()
     end
 end)
 
--- 2. Simulasi Tahan & Lepas Murni (Satu Jalur Bersih Tanpa Bentrok)
+-- 2. Simulasi Hold / Release Bersih ke CatchInput & Layar
 local function setHoldState(shouldHold)
     if isHolding == shouldHold then return end
     isHolding = shouldHold
 
     local vp = Camera.ViewportSize
-    -- Klik di area kosong (kanan bawah tengah) agar tidak mengenai tombol UI lain
     local cx, cy = vp.X * 0.72, vp.Y * 0.65
 
     pcall(function()
         VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, shouldHold, game, 0)
+    end)
+
+    -- Cadangan Touch untuk Android / Mobile Executor
+    pcall(function()
+        VirtualInputManager:SendTouchEvent(1, shouldHold and 0 or 2, cx, cy)
     end)
 end
 
@@ -70,7 +79,7 @@ local function getReelPanel()
     return nil
 end
 
--- 4. Deteksi Jarum Vertikal (|) & Zona Target di dalam ReelPanel
+-- 4. Deteksi Jarum (|) & Zona Target di dalam ReelPanel
 local function getNeedleAndZone(reelPanel)
     local needle = nil
     local goldZone = nil
@@ -80,10 +89,8 @@ local function getNeedleAndZone(reelPanel)
             local dSize = desc.AbsoluteSize
             local pSize = desc.Parent.AbsoluteSize
 
-            -- Jarum vertikal: lebar tipis (1-14px), tinggi >= 18px
             if dSize.X >= 1 and dSize.X <= 14 and dSize.Y >= 18 and dSize.Y <= 90 then
                 needle = desc
-            -- Zona target emas: lebar lebih besar dari jarum namun lebih kecil dari rel induk
             elseif dSize.X >= 20 and dSize.X < (pSize.X * 0.88) and dSize.Y >= 16 and dSize.Y <= 90 and pSize.X > 150 then
                 goldZone = desc
             end
@@ -100,8 +107,14 @@ local function executeSingleCast()
 
     pcall(function()
         VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
-        task.wait(0.08)
+        task.wait(0.07)
         VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+    end)
+
+    pcall(function()
+        VirtualInputManager:SendTouchEvent(1, 0, cx, cy)
+        task.wait(0.07)
+        VirtualInputManager:SendTouchEvent(1, 2, cx, cy)
     end)
 
     local char = LocalPlayer.Character
@@ -111,10 +124,12 @@ local function executeSingleCast()
     end
 end
 
--- 6. Loop Tracking Real-Time
-RunService.RenderStepped:Connect(function()
+-- 6. Loop Predictive PD Control di RenderStepped
+local stepName = "Forge909_PD_" .. randomId()
+RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value + 5, function(dt)
     if not isEnabled then
         setHoldState(false)
+        lastNeedleX = nil
         return
     end
 
@@ -127,16 +142,42 @@ RunService.RenderStepped:Connect(function()
             local needleX = needle.AbsolutePosition.X + (needle.AbsoluteSize.X * 0.5)
             local zoneX = goldZone.AbsolutePosition.X + (goldZone.AbsoluteSize.X * 0.5)
 
-            -- Tahan = Jarum bergerak ke KANAN | Lepas = Jarum turun ke KIRI
-            if needleX < (zoneX - 2) then
-                setHoldState(true)
-            elseif needleX > (zoneX + 2) then
-                setHoldState(false)
+            -- Hitung kecepatan aktual jarum (pixel per detik)
+            local velocity = 0
+            if lastNeedleX and dt > 0 then
+                velocity = (needleX - lastNeedleX) / dt
+
+                -- Kalibrasi otomatis: jika ditahan tapi jarum malah bergerak ke kiri terus, balik arah!
+                if isHolding and velocity < -40 then
+                    wrongDirectionFrames = wrongDirectionFrames + 1
+                    if wrongDirectionFrames >= 6 then
+                        holdMovesRight = not holdMovesRight
+                        wrongDirectionFrames = 0
+                    end
+                elseif isHolding and velocity > 40 then
+                    wrongDirectionFrames = 0
+                end
+            end
+            lastNeedleX = needleX
+
+            -- Prediksi posisi jarum 0.085 detik ke depan untuk mengerem momentum sebelum meleset
+            local predictedNeedleX = needleX + (velocity * 0.085)
+            local errorDist = zoneX - predictedNeedleX
+
+            if holdMovesRight then
+                -- Hold menggerakkan jarum ke kanan (+X)
+                setHoldState(errorDist > 0)
+            else
+                -- Hold menggerakkan jarum ke kiri (-X)
+                setHoldState(errorDist < 0)
             end
         else
+            lastNeedleX = nil
             setHoldState(true)
         end
     else
+        lastNeedleX = nil
+        wrongDirectionFrames = 0
         setHoldState(false)
     end
 
@@ -155,7 +196,7 @@ RunService.RenderStepped:Connect(function()
     wasMinigameActive = isActive
 end)
 
--- 7. Panel Kontrol Mini
+-- 7. Panel Kontrol Mini (gethui)
 local function buildUI()
     local parentTarget = CoreGui
     if typeof(gethui) == "function" then
@@ -184,7 +225,7 @@ local function buildUI()
     toggleBtn.Size = UDim2.new(1, -16, 0, 32)
     toggleBtn.Position = UDim2.new(0, 8, 0, 8)
     toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
-    toggleBtn.Text = "REEL AUTO-HOLD: ON"
+    toggleBtn.Text = "PD NEEDLE LOCK: ON"
     toggleBtn.TextColor3 = Color3.fromRGB(90, 255, 130)
     toggleBtn.Font = Enum.Font.GothamBold
     toggleBtn.TextSize = 11
@@ -206,14 +247,8 @@ local function buildUI()
         while sg.Parent do
             local rp = getReelPanel()
             if rp then
-                local n, z = getNeedleAndZone(rp)
-                if n and z then
-                    statusLbl.Text = isHolding and "HOLDING (Jarum -> Kanan)" or "RELEASED (Jarum -> Kiri)"
-                    statusLbl.TextColor3 = isHolding and Color3.fromRGB(100, 255, 150) or Color3.fromRGB(255, 210, 90)
-                else
-                    statusLbl.Text = "ReelPanel Aktif (Mencari Jarum...)"
-                    statusLbl.TextColor3 = Color3.fromRGB(130, 210, 255)
-                end
+                statusLbl.Text = (isHolding and "LOCKING [HOLD]" or "LOCKING [RELEASE]") .. (holdMovesRight and " (R)" or " (L)")
+                statusLbl.TextColor3 = Color3.fromRGB(100, 255, 150)
             else
                 statusLbl.Text = "Menunggu Gigitan Ikan..."
                 statusLbl.TextColor3 = Color3.fromRGB(185, 195, 210)
@@ -225,7 +260,7 @@ local function buildUI()
     toggleBtn.MouseButton1Click:Connect(function()
         isEnabled = not isEnabled
         if not isEnabled then setHoldState(false) end
-        toggleBtn.Text = isEnabled and "REEL AUTO-HOLD: ON" or "REEL AUTO-HOLD: OFF"
+        toggleBtn.Text = isEnabled and "PD NEEDLE LOCK: ON" or "PD NEEDLE LOCK: OFF"
         toggleBtn.TextColor3 = isEnabled and Color3.fromRGB(90, 255, 130) or Color3.fromRGB(255, 90, 90)
     end)
 end
