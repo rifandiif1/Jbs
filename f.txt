@@ -1,9 +1,8 @@
--- SproutClient.FishingPanel Exact Reverse-Engineered Auto-Fish
--- Berdasarkan Decompile Resmi:
+-- SproutClient.FishingPanel Exact Reverse-Engineered Auto-Fish (No Early Reel-In)
 -- 1. Charge: Membaca langsung t_25.t, period, & sweet[1..2] -> 100% PERFECT CAST!
--- 2. Wait: Otomatis klik "Reel In" begitu ikan menyambar!
--- 3. Reel: Menyamakan pusat kotak (New_10.x + New_10.width * 0.5) tepat ke posisi jarum (New_10.fish)!
--- 4. Server-Valid: Input asli via VirtualInputManager -> lolos FishReel_m.encode & 100% bisa dijual!
+-- 2. Wait: Diam menunggu ikan menyambar (tidak mengklik tombol batal "Reel In")
+-- 3. Reel: Menyamakan pusat kotak (New_10.x + New_10.width * 0.5) tepat ke posisi jarum (New_10.fish)
+-- 4. Server-Valid: Input asli via VirtualInputManager -> lolos FishReel_m.encode & 100% bisa dijual
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -22,9 +21,7 @@ local autoCastLoop = true
 local isHolding = false
 local statusText = "Menunggu FishingPanel..."
 
--- Pelacak kecepatan kotak (New_10.x) untuk pengereman presisi
 local lastBoxCenter = nil
-local lastWaitClick = 0
 local lastIdleCast = 0
 
 local function randomId()
@@ -46,13 +43,12 @@ idledConn = LocalPlayer.Idled:Connect(function()
     end
 end)
 
--- 2. Pengirim Input MouseButton1 Tunggal yang Bersih (Dibaca langsung oleh UserInputService.InputBegan/Ended di bindPress)
+-- 2. Pengirim Input MouseButton1 Tunggal yang Bersih
 local function setHoldInput(shouldHold)
     if isHolding == shouldHold then return end
     isHolding = shouldHold
 
     local vp = Camera.ViewportSize
-    -- Titik aman di tengah-bawah layar yang tidak mengenai tombol HUD apa pun (lolos filter GetGuiObjectsAtPosition)
     local cx, cy = vp.X * 0.5, vp.Y * 0.72
 
     pcall(function()
@@ -97,13 +93,10 @@ local function inspectFishingPanel()
 
                     for _, val in pairs(upvals) do
                         if type(val) == "table" then
-                            -- Identifikasi tabel New_10 (Reel state: memiliki x, width, fish, progress, inside)
                             if val.x ~= nil and val.width ~= nil and val.fish ~= nil and val.progress ~= nil then
                                 stateObj = val
-                            -- Identifikasi t_25 (Charge state: memiliki held, t, sent) atau t_58 (Reel wrapper: memiliki holding, sent, acc)
                             elseif val.held ~= nil and val.t ~= nil and val.sent ~= nil then
                                 sessionObj = val
-                            -- Identifikasi arg47 (Charge config: memiliki period & sweet)
                             elseif val.period ~= nil and val.sweet ~= nil then
                                 chargeCfg = val
                             end
@@ -123,38 +116,16 @@ local function inspectFishingPanel()
     return "idle"
 end
 
--- 5. Klik Tombol "Reel In" (FishingWait) Otomatis Saat Ikan Menyambar
-local function checkAndClickReelIn()
+-- 5. Cek apakah pelampung sedang dilempar di air (FishingWait muncul = sedang menunggu gigitan)
+local function isWaitingForBite()
     local sproutHud = PlayerGui:FindFirstChild("SproutHud")
     if not sproutHud then return false end
 
     local waitFrame = sproutHud:FindFirstChild("FishingWait", true)
-    if waitFrame and waitFrame.Visible then
-        if tick() - lastWaitClick >= 0.35 then
-            lastWaitClick = tick()
-            local btn = waitFrame:FindFirstChildWhichIsA("TextButton", true)
-            if btn then
-                if typeof(getconnections) == "function" then
-                    for _, sig in ipairs({ btn.MouseButton1Click, btn.Activated }) do
-                        for _, c in ipairs(getconnections(sig)) do
-                            if c.Function and c.Enabled then
-                                task.spawn(function() pcall(c.Function) end)
-                            end
-                        end
-                    end
-                elseif typeof(firesignal) == "function" then
-                    pcall(firesignal, btn.Activated)
-                    pcall(firesignal, btn.MouseButton1Click)
-                end
-            end
-        end
-        statusText = "Ikan Menyambar! Mengklik Reel In..."
-        return true
-    end
-    return false
+    return (waitFrame ~= nil and waitFrame.Visible)
 end
 
--- 6. Loop Utama RenderStepped (Sinkronisasi Exact dengan Rumus Decompile FishingPanel)
+-- 6. Loop Utama RenderStepped
 RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(dt)
     if isUnloaded then return end
     if not isEnabled then
@@ -166,7 +137,7 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
 
     local mode, obj1, obj2 = inspectFishingPanel()
 
-    -- A. FASE CHARGE -> Gunakan rumus asli FishingPanel: power = (t / period % 2)
+    -- A. FASE CHARGE -> Rumus asli FishingPanel: power = (t / period % 2)
     if mode == "charge" and obj1 and obj2 then
         lastBoxCenter = nil
         if obj1.sent then
@@ -187,7 +158,6 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
         local sweetMax = obj2.sweet[2] or 0.98
         local sweetMid = (sweetMin + sweetMax) * 0.5
 
-        -- Lepas tepat saat bar naik (rawCycle <= 1) dan menyentuh titik tengah zona hijau sweet!
         if rawCycle <= 1 and power >= sweetMid then
             setHoldInput(false)
             statusText = string.format("PERFECT RELEASE! (%.2f)", power)
@@ -206,18 +176,15 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
         local fishTarget = tonumber(obj1.fish) or 0.5
         local prog = tonumber(obj1.progress) or 0
 
-        -- Hitung kecepatan aktual kotak (boxCenter)
         local boxVel = 0
         if lastBoxCenter and dt > 0 then
             boxVel = (boxCenter - lastBoxCenter) / dt
         end
         lastBoxCenter = boxCenter
 
-        -- Kontroler PD: Prediksi posisi pusat kotak 0.085s ke depan agar berhenti tepat di tengah jarum
         local predictedCenter = boxCenter + (boxVel * 0.085)
         local errorDist = fishTarget - predictedCenter
 
-        -- Hold mendorong x ke kanan (+), Release membiarkan x turun ke kiri (-)
         setHoldInput(errorDist > 0)
 
         statusText = string.format("REEL %d%% | %s | Box:%.2f Fish:%.2f", math.floor(prog * 100), obj1.inside and "IN" or "OUT", boxCenter, fishTarget)
@@ -230,14 +197,15 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
         setHoldInput(false)
     end
 
-    if checkAndClickReelIn() then
+    -- Jika pelampung sudah di air (FishingWait tampil), diam tunggu ikan menyambar
+    if isWaitingForBite() then
+        statusText = "Menunggu Ikan Menyambar..."
         return
     end
 
-    -- Jika benar-benar idle (tidak sedang menunggu pelampung & autoCastLoop aktif), lempar pancing otomatis
+    -- Jika benar-benar idle dan autoCastLoop aktif, lempar pancing otomatis
     if autoCastLoop and (tick() - lastIdleCast >= 2.2) then
         lastIdleCast = tick()
-        -- Klik 1x untuk memunculkan CastMeter
         local vp = Camera.ViewportSize
         local cx, cy = vp.X * 0.5, vp.Y * 0.72
         pcall(function()
