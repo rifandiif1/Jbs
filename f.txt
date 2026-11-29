@@ -1,172 +1,213 @@
--- Active Minigame Script & Upvalue Locator (via RunService Connections)
--- Menemukan lokasi pasti LocalScript/ModuleScript yang menggerakkan ReelPanel
+-- FishingPanel Exact Memory-Table Patch (SproutClient.FishingPanel)
+-- Mengunci lebar zona asli (width0 = 1.0, zone = 1.0) & status inside = true
+-- Non-Instant (Mengikuti minTime asli server agar ID ikan 100% sah & bisa dijual)
 
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local VirtualUser = game:GetService("VirtualUser")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 
-local reportText = ""
-local outLabel = nil
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Camera = workspace.CurrentCamera
+
+local isEnabled = true
+local autoCastOnEnd = true
+local wasReeling = false
+local tapScheduled = false
 
 local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
 end
 
-local function scanActiveFishingScripts()
-    if typeof(getconnections) ~= "function" then
-        reportText = "Executor tidak mendukung getconnections()."
-        if outLabel then outLabel.Text = reportText end
-        return
+-- 1. Anti-AFK
+LocalPlayer.Idled:Connect(function()
+    if isEnabled then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end)
+
+-- 2. Patch Langsung Tabel Upvalue di SproutClient.FishingPanel
+local cachedFishingFn = nil
+
+local function getFishingPanelFunction()
+    if cachedFishingFn and islclosure(cachedFishingFn) then
+        return cachedFishingFn
+    end
+    if typeof(getconnections) ~= "function" then return nil end
+
+    for _, conn in ipairs(getconnections(RunService.RenderStepped)) do
+        local fn = conn.Function
+        if fn and conn.Enabled and not isexecutorclosure(fn) then
+            local info = debug.getinfo(fn)
+            if info and info.source and string.find(info.source, "FishingPanel", 1, true) then
+                cachedFishingFn = fn
+                return fn
+            end
+        end
+    end
+    return nil
+end
+
+local function patchFishingState()
+    local fn = getFishingPanelFunction()
+    if not fn or typeof(debug.getupvalues) ~= "function" then return false end
+
+    local ok, upvals = pcall(debug.getupvalues, fn)
+    if not ok or type(upvals) ~= "table" then return false end
+
+    local activeReel = false
+
+    for _, val in pairs(upvals) do
+        if type(val) == "table" then
+            -- Upvalue [5]: State utama minigame (width0, inside, progress, fish)
+            if val.width0 ~= nil or val.inside ~= nil then
+                val.width0 = 1.0
+                val.inside = true
+            end
+            -- Upvalue [30]: Konfigurasi sesi ikan (zone, phase)
+            if val.zone ~= nil then
+                val.zone = 1.0
+            end
+            if val.phase == "reel" then
+                activeReel = true
+            end
+        end
     end
 
-    local lines = { "=== HASIL LACAK SCRIPT MINIGAME ===" }
-    local foundCount = 0
+    return activeReel
+end
 
-    local signals = {
-        { name = "RenderStepped", sig = RunService.RenderStepped },
-        { name = "Heartbeat", sig = RunService.Heartbeat },
-        { name = "Stepped", sig = RunService.Stepped }
-    }
+-- 3. Klik 1x untuk Lempar Kail Berikutnya (via FishingInput & VirtualInput)
+local function executeSingleCast()
+    local fInput = PlayerGui:FindFirstChild("FishingInput") or PlayerGui:FindFirstChild("fishinginput")
+    local catchBtn = fInput and fInput:FindFirstChild("CatchInput")
 
-    for _, item in ipairs(signals) do
-        for _, conn in ipairs(getconnections(item.sig)) do
-            local fn = conn.Function
-            if fn and conn.Enabled and not isexecutorclosure(fn) then
-                local info = debug.getinfo(fn)
-                local src = info and info.source or "Unknown"
-                local lowSrc = string.lower(src)
-
-                -- Saring fungsi yang berasal dari modul Fishing, Sprout, Hud, Reel, atau PlayerScripts
-                if string.find(lowSrc, "fish") or string.find(lowSrc, "reel") or string.find(lowSrc, "sprout")
-                    or string.find(lowSrc, "hud") or string.find(lowSrc, "catch") or string.find(lowSrc, "minigame")
-                    or string.find(lowSrc, "playerscripts") then
-
-                    foundCount = foundCount + 1
-                    table.insert(lines, string.format("\n[%d] Signal: %s (Baris %s)", foundCount, item.name, tostring(info.currentline)))
-                    table.insert(lines, "Lokasi Script: " .. src)
-
-                    -- Baca isi upvalue di dalam fungsi tersebut untuk melihat variabel zona/progres
-                    if typeof(debug.getupvalues) == "function" then
-                        local ok, upvals = pcall(debug.getupvalues, fn)
-                        if ok and type(upvals) == "table" then
-                            local uvList = {}
-                            for idx, val in pairs(upvals) do
-                                local t = typeof(val)
-                                if t == "boolean" or t == "number" or t == "string" or t == "Instance" then
-                                    local vStr = (t == "Instance") and val.Name or tostring(val)
-                                    table.insert(uvList, string.format("[%s]=%s (%s)", tostring(idx), vStr, t))
-                                elseif t == "table" then
-                                    local keys = {}
-                                    local c = 0
-                                    for k, v in pairs(val) do
-                                        c = c + 1
-                                        if c <= 6 then
-                                            table.insert(keys, tostring(k) .. ":" .. tostring(v))
-                                        end
-                                    end
-                                    table.insert(uvList, string.format("[%s]=Table{%s}", tostring(idx), table.concat(keys, ", ")))
-                                end
-                            end
-                            if #uvList > 0 then
-                                table.insert(lines, "Upvalues: " .. table.concat(uvList, " | "))
-                            end
-                        end
-                    end
+    if catchBtn and catchBtn:IsA("GuiButton") and typeof(getconnections) == "function" then
+        for _, sig in ipairs({ catchBtn.MouseButton1Down, catchBtn.MouseButton1Click, catchBtn.Activated }) do
+            for _, conn in ipairs(getconnections(sig)) do
+                if conn.Function and conn.Enabled then
+                    task.spawn(function() pcall(conn.Function) end)
                 end
             end
         end
     end
 
-    if foundCount == 0 then
-        table.insert(lines, "\nBelum ada koneksi minigame terdeteksi. Tekan SCAN ulang SAAT bar 'Click & Hold Anywhere!' sedang muncul di layar!")
-    end
+    local vp = Camera.ViewportSize
+    local cx, cy = vp.X * 0.5, vp.Y * 0.5
 
-    reportText = table.concat(lines, "\n")
-    if outLabel then
-        outLabel.Text = reportText
-    end
+    pcall(function()
+        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
+        task.wait(0.07)
+        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+    end)
+
+    pcall(function()
+        VirtualInputManager:SendTouchEvent(1, 0, cx, cy)
+        task.wait(0.07)
+        VirtualInputManager:SendTouchEvent(1, 2, cx, cy)
+    end)
 end
 
--- Bangun UI Panel Kecil di gethui()
-local parentTarget = CoreGui
-if typeof(gethui) == "function" then
-    pcall(function() parentTarget = gethui() end)
-end
+-- 4. Loop Sinkronisasi Setiap Frame
+local stepName = "Forge909_FP_" .. randomId()
+RunService:BindToRenderStep(stepName, Enum.RenderPriority.First.Value, function()
+    if not isEnabled then return end
 
-local sg = Instance.new("ScreenGui")
-sg.Name = randomId()
-sg.ResetOnSpawn = false
-sg.DisplayOrder = 999999
-sg.Parent = parentTarget
+    local isReelingNow = patchFishingState()
 
-local main = Instance.new("Frame")
-main.Name = randomId()
-main.Size = UDim2.new(0, 340, 0, 230)
-main.Position = UDim2.new(0.05, 0, 0.2, 0)
-main.BackgroundColor3 = Color3.fromRGB(16, 18, 22)
-main.BorderSizePixel = 0
-main.Active = true
-main.Draggable = true
-main.Parent = sg
-Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
+    -- Cek juga visibilitas FishingInput sebagai cadangan deteksi selesai
+    local fInput = PlayerGui:FindFirstChild("FishingInput") or PlayerGui:FindFirstChild("fishinginput")
+    if fInput and fInput:IsA("ScreenGui") and fInput.Enabled then
+        isReelingNow = true
+    end
 
-local scanBtn = Instance.new("TextButton")
-scanBtn.Name = randomId()
-scanBtn.Size = UDim2.new(0.48, -6, 0, 28)
-scanBtn.Position = UDim2.new(0, 8, 0, 8)
-scanBtn.BackgroundColor3 = Color3.fromRGB(35, 115, 65)
-scanBtn.Text = "1. SCAN SCRIPT AKTIF"
-scanBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-scanBtn.Font = Enum.Font.GothamBold
-scanBtn.TextSize = 10
-scanBtn.Parent = main
-Instance.new("UICorner", scanBtn).CornerRadius = UDim.new(0, 6)
-
-local copyBtn = Instance.new("TextButton")
-copyBtn.Name = randomId()
-copyBtn.Size = UDim2.new(0.48, -6, 0, 28)
-copyBtn.Position = UDim2.new(0.52, 0, 0, 8)
-copyBtn.BackgroundColor3 = Color3.fromRGB(40, 80, 125)
-copyBtn.Text = "2. COPY HASIL"
-copyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-copyBtn.Font = Enum.Font.GothamBold
-copyBtn.TextSize = 10
-copyBtn.Parent = main
-Instance.new("UICorner", copyBtn).CornerRadius = UDim.new(0, 6)
-
-local scroll = Instance.new("ScrollingFrame")
-scroll.Name = randomId()
-scroll.Size = UDim2.new(1, -16, 1, -46)
-scroll.Position = UDim2.new(0, 8, 0, 40)
-scroll.BackgroundColor3 = Color3.fromRGB(10, 11, 14)
-scroll.BorderSizePixel = 0
-scroll.ScrollBarThickness = 4
-scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-scroll.Parent = main
-Instance.new("UICorner", scroll).CornerRadius = UDim.new(0, 6)
-
-outLabel = Instance.new("TextLabel")
-outLabel.Name = randomId()
-outLabel.Size = UDim2.new(1, -10, 0, 0)
-outLabel.AutomaticSize = Enum.AutomaticSize.Y
-outLabel.Position = UDim2.new(0, 5, 0, 4)
-outLabel.BackgroundTransparency = 1
-outLabel.Text = "Klik '1. SCAN SCRIPT AKTIF' saat minigame memancing sedang muncul..."
-outLabel.TextColor3 = Color3.fromRGB(210, 220, 230)
-outLabel.Font = Enum.Font.Code
-outLabel.TextSize = 10
-outLabel.TextWrapped = true
-outLabel.TextXAlignment = Enum.TextXAlignment.Left
-outLabel.Parent = scroll
-
-scanBtn.MouseButton1Click:Connect(scanActiveFishingScripts)
-copyBtn.MouseButton1Click:Connect(function()
-    if typeof(setclipboard) == "function" then
-        setclipboard(reportText)
-        copyBtn.Text = "COPIED!"
-        task.delay(1.2, function()
-            if copyBtn and copyBtn.Parent then copyBtn.Text = "2. COPY HASIL" end
+    -- Tepat saat fase reel / FishingInput selesai (true -> false): tunggu 1.1 detik lalu klik 1x
+    if wasReeling and not isReelingNow and autoCastOnEnd and not tapScheduled then
+        tapScheduled = true
+        task.spawn(function()
+            task.wait(1.1)
+            if isEnabled and autoCastOnEnd then
+                executeSingleCast()
+            end
+            tapScheduled = false
         end)
     end
+
+    wasReeling = isReelingNow
 end)
+
+-- 5. Panel Kontrol Mini (Tersembunyi di gethui)
+local function buildUI()
+    local parentTarget = CoreGui
+    if typeof(gethui) == "function" then
+        pcall(function() parentTarget = gethui() end)
+    end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = randomId()
+    sg.ResetOnSpawn = false
+    sg.DisplayOrder = 999999
+    sg.Parent = parentTarget
+
+    local frame = Instance.new("Frame")
+    frame.Name = randomId()
+    frame.Size = UDim2.new(0, 225, 0, 74)
+    frame.Position = UDim2.new(0.05, 0, 0.25, 0)
+    frame.BackgroundColor3 = Color3.fromRGB(18, 20, 24)
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Draggable = true
+    frame.Parent = sg
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+    local toggleBtn = Instance.new("TextButton")
+    toggleBtn.Name = randomId()
+    toggleBtn.Size = UDim2.new(1, -16, 0, 32)
+    toggleBtn.Position = UDim2.new(0, 8, 0, 8)
+    toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
+    toggleBtn.Text = "FISHINGPANEL LOCK: ON"
+    toggleBtn.TextColor3 = Color3.fromRGB(90, 255, 130)
+    toggleBtn.Font = Enum.Font.GothamBold
+    toggleBtn.TextSize = 11
+    toggleBtn.Parent = frame
+    Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
+
+    local statusLbl = Instance.new("TextLabel")
+    statusLbl.Name = randomId()
+    statusLbl.Size = UDim2.new(1, -16, 0, 22)
+    statusLbl.Position = UDim2.new(0, 8, 0, 44)
+    statusLbl.BackgroundTransparency = 1
+    statusLbl.Text = "Target: SproutClient.FishingPanel"
+    statusLbl.TextColor3 = Color3.fromRGB(170, 175, 185)
+    statusLbl.Font = Enum.Font.Gotham
+    statusLbl.TextSize = 10
+    statusLbl.Parent = frame
+
+    task.spawn(function()
+        while sg.Parent do
+            local fn = getFishingPanelFunction()
+            if fn then
+                statusLbl.Text = wasReeling and "Active: width0=1.0 & inside=true" or "Hooked: FishingPanel Siap!"
+                statusLbl.TextColor3 = wasReeling and Color3.fromRGB(100, 255, 150) or Color3.fromRGB(130, 210, 255)
+            else
+                statusLbl.Text = "Mencari SproutClient.FishingPanel..."
+                statusLbl.TextColor3 = Color3.fromRGB(255, 190, 90)
+            end
+            task.wait(0.3)
+        end
+    end)
+
+    toggleBtn.MouseButton1Click:Connect(function()
+        isEnabled = not isEnabled
+        toggleBtn.Text = isEnabled and "FISHINGPANEL LOCK: ON" or "FISHINGPANEL LOCK: OFF"
+        toggleBtn.TextColor3 = isEnabled and Color3.fromRGB(90, 255, 130) or Color3.fromRGB(255, 90, 90)
+    end)
+end
+
+buildUI()
