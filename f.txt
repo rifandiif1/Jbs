@@ -1,6 +1,6 @@
--- SproutClient.FishingPanel True-Physics Controller (ReelZone Chases FishNeedle)
--- Memahami fisika asli FishingPanel: Hold menggerakkan ReelZone (Kotak), FishNeedle adalah target ikan!
--- Zero Memory Tampering (100% Lolos Validasi Server & Bisa Dijual) + Tombol Close (X)
+-- SproutClient.FishingPanel Precision Needle-to-Zone Controller + Full Perfect Cast + Unload (X)
+-- Fisika Asli: Hold menggerakkan FishNeedle (Jarum) ke kanan, ReelZone (Kotak) adalah target!
+-- Zero Memory Tampering (100% Lolos Validasi Server & Bisa Dijual)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -21,17 +21,20 @@ local wasReeling = false
 local castScheduled = false
 local statusText = "Menunggu FishingPanel..."
 
--- Pelacak kecepatan kotak ReelZone (bukan kecepatan jarum ikan!)
-local lastZoneScale = nil
-local zoneMovesRightOnHold = true
-local dirMismatchFrames = 0
+-- Pengaturan Durasi Charge untuk Perfect Cast (detik) - bisa diubah lewat tombol +/- di UI
+local chargeTargetDuration = 1.68
 local chargeHoldStart = 0
+
+-- Pelacak fisika jarum (FishNeedle)
+local lastNeedleScale = nil
+local needleMovesRightOnHold = true
+local dirMismatchFrames = 0
 
 local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
 end
 
-local stepName = "Forge909_ZoneChase_" .. randomId()
+local stepName = "Forge909_TrueNeedle_" .. randomId()
 local uiScreenGui = nil
 
 -- 1. Anti-AFK
@@ -46,7 +49,7 @@ idledConn = LocalPlayer.Idled:Connect(function()
     end
 end)
 
--- 2. Input Tahan & Lepas Asli (Satu Jalur Bersih ke Layar / CatchInput)
+-- 2. Input Tahan & Lepas Tunggal (MouseButton1 murni tanpa bentrok TouchEvent)
 local function setHoldInput(shouldHold)
     if isHolding == shouldHold then return end
     isHolding = shouldHold
@@ -56,9 +59,6 @@ local function setHoldInput(shouldHold)
 
     pcall(function()
         VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, shouldHold, game, 0)
-    end)
-    pcall(function()
-        VirtualInputManager:SendTouchEvent(1, shouldHold and 0 or 2, cx, cy)
     end)
 end
 
@@ -83,7 +83,7 @@ end
 -- 4. Baca Telemetri Read-Only dari SproutClient.FishingPanel
 local function readCleanTelemetry()
     if typeof(getconnections) ~= "function" or typeof(debug.getupvalues) ~= "function" then
-        return "err", nil, nil, 0, nil, nil
+        return "err", nil, nil, 0, nil
     end
 
     local activeFn = nil
@@ -99,19 +99,18 @@ local function readCleanTelemetry()
     end
 
     if not activeFn then
-        return "disconnected", nil, nil, 0, nil, nil
+        return "disconnected", nil, nil, 0, nil
     end
 
     local ok, upvals = pcall(debug.getupvalues, activeFn)
     if not ok or type(upvals) ~= "table" then
-        return "disconnected", nil, nil, 0, nil, nil
+        return "disconnected", nil, nil, 0, nil
     end
 
     local stateTable = nil
     local sessionTable = nil
     local zoneInst = nil
     local needleInst = nil
-    local chargeRatio = nil
 
     for _, val in pairs(upvals) do
         if type(val) == "table" then
@@ -119,14 +118,6 @@ local function readCleanTelemetry()
                 stateTable = val
             elseif val.phase ~= nil then
                 sessionTable = val
-            end
-            for k, tv in pairs(val) do
-                if type(k) == "string" and type(tv) == "number" then
-                    local kl = string.lower(k)
-                    if (string.find(kl, "charge", 1, true) or string.find(kl, "power", 1, true)) and tv >= 0 and tv <= 1.05 then
-                        chargeRatio = tv
-                    end
-                end
             end
         elseif typeof(val) == "Instance" then
             if val.Name == "ReelZone" then
@@ -144,25 +135,7 @@ local function readCleanTelemetry()
         phase = "reel"
     end
 
-    if phase ~= "reel" and isHolding and chargeRatio == nil then
-        local sproutHud = PlayerGui:FindFirstChild("SproutHud")
-        if sproutHud and sproutHud.Enabled then
-            for _, desc in ipairs(sproutHud:GetDescendants()) do
-                if desc:IsA("GuiObject") and desc.Visible then
-                    local low = string.lower(desc.Name)
-                    if string.find(low, "charge", 1, true) or string.find(low, "power", 1, true) or string.find(low, "cast", 1, true) then
-                        if desc.Size.X.Scale > 0.05 and desc.Size.X.Scale <= 1 then
-                            chargeRatio = desc.Size.X.Scale
-                            phase = "charge"
-                            break
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    return phase, needleInst, zoneInst, prog, chargeRatio, stateTable
+    return phase, needleInst, zoneInst, prog, stateTable
 end
 
 -- 5. Mulai Siklus Lempar Kail
@@ -172,35 +145,34 @@ local function startCastCycle()
     setHoldInput(true)
 end
 
--- 6. Loop Utama RenderStepped (Kotak ReelZone Mengejar Target FishNeedle)
+-- 6. Loop Utama RenderStepped (FishNeedle Mengejar ReelZone)
 RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(dt)
     if isUnloaded then return end
     if not isEnabled then
         setHoldInput(false)
-        lastZoneScale = nil
-        statusText = "OFF (Tekan ON untuk mulai)"
+        lastNeedleScale = nil
+        statusText = "OFF"
         return
     end
 
-    local phase, needleInst, zoneInst, prog, chargeRatio, stateTable = readCleanTelemetry()
+    local phase, needleInst, zoneInst, prog, stateTable = readCleanTelemetry()
 
-    -- A. FASE CHARGE -> Lepas tepat di 0.96 - 0.99 untuk lemparan PERFECT
+    -- A. FASE CHARGE -> Tahan penuh sesuai chargeTargetDuration (1.68s) agar PERFECT
     if phase == "charge" or (isHolding and phase ~= "reel" and chargeHoldStart > 0) then
         if chargeHoldStart == 0 then
             chargeHoldStart = tick()
-            setHoldInput(true)
         end
 
         local elapsed = tick() - chargeHoldStart
-        local ratio = chargeRatio or math.clamp(elapsed / 0.92, 0, 1)
+        local pct = math.clamp(elapsed / chargeTargetDuration, 0, 1)
 
-        if ratio >= 0.96 or elapsed >= 0.96 then
+        if elapsed >= chargeTargetDuration then
             setHoldInput(false)
             chargeHoldStart = 0
-            statusText = string.format("PERFECT CAST! (%d%%)", math.floor(math.min(ratio, 1) * 100))
+            statusText = string.format("PERFECT CAST! (%.2fs)", chargeTargetDuration)
         else
             setHoldInput(true)
-            statusText = string.format("CHARGING: %d%%", math.floor(ratio * 100))
+            statusText = string.format("CHARGING: %d%% (%.2fs)", math.floor(pct * 100), elapsed)
         end
         wasReeling = false
         return
@@ -208,33 +180,32 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
         chargeHoldStart = 0
     end
 
-    -- B. FASE REEL -> Kendalikan ReelZone (Kotak) agar pusatnya mengejar FishNeedle (Target)
+    -- B. FASE REEL -> Kendalikan FishNeedle (Jarum) agar menempel di tengah ReelZone (Kotak)
     local isReelingNow = (phase == "reel")
     if isReelingNow then
-        local fishTargetScale = nil
+        local needleCenterScale = nil
         local zoneCenterScale = nil
 
         if needleInst and zoneInst and needleInst:IsA("GuiObject") and zoneInst:IsA("GuiObject") then
-            -- FishNeedle = Target Ikan | ReelZone = Kotak yang kita gerakkan dengan Hold/Release
-            fishTargetScale = needleInst.Position.X.Scale + (needleInst.Size.X.Scale * (0.5 - needleInst.AnchorPoint.X))
+            needleCenterScale = needleInst.Position.X.Scale + (needleInst.Size.X.Scale * (0.5 - needleInst.AnchorPoint.X))
             zoneCenterScale = zoneInst.Position.X.Scale + (zoneInst.Size.X.Scale * (0.5 - zoneInst.AnchorPoint.X))
         elseif stateTable and stateTable.fish then
-            fishTargetScale = tonumber(stateTable.fish) or 0.5
-            zoneCenterScale = lastZoneScale or 0.5
+            zoneCenterScale = tonumber(stateTable.fish) or 0.5
+            needleCenterScale = lastNeedleScale or 0.5
         end
 
-        if fishTargetScale and zoneCenterScale then
-            -- Hitung kecepatan aktual KOTAK (ReelZone)
-            local zoneVel = 0
-            if lastZoneScale and dt > 0 then
-                zoneVel = (zoneCenterScale - lastZoneScale) / dt
+        if needleCenterScale and zoneCenterScale then
+            -- Hitung kecepatan aktual JARUM (FishNeedle)
+            local needleVel = 0
+            if lastNeedleScale and dt > 0 then
+                needleVel = (needleCenterScale - lastNeedleScale) / dt
 
-                -- Kalibrasi arah gerak kotak saat ditahan (seharusnya bergerak ke kanan / +)
-                if isHolding and math.abs(zoneVel) > 0.08 then
-                    if (zoneMovesRightOnHold and zoneVel < -0.08) or (not zoneMovesRightOnHold and zoneVel > 0.08) then
+                -- Kalibrasi otomatis arah gerak jarum saat ditahan
+                if isHolding and math.abs(needleVel) > 0.08 then
+                    if (needleMovesRightOnHold and needleVel < -0.08) or (not needleMovesRightOnHold and needleVel > 0.08) then
                         dirMismatchFrames = dirMismatchFrames + 1
-                        if dirMismatchFrames >= 5 then
-                            zoneMovesRightOnHold = not zoneMovesRightOnHold
+                        if dirMismatchFrames >= 4 then
+                            needleMovesRightOnHold = not needleMovesRightOnHold
                             dirMismatchFrames = 0
                         end
                     else
@@ -242,26 +213,26 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
                     end
                 end
             end
-            lastZoneScale = zoneCenterScale
+            lastNeedleScale = needleCenterScale
 
-            -- Prediksi posisi kotak 0.12 detik ke depan untuk mengerem momentum kotak tepat di tengah jarum
-            local predictedZonePos = zoneCenterScale + (zoneVel * 0.12)
-            local distanceToFish = fishTargetScale - predictedZonePos
+            -- Prediksi posisi jarum 0.095 detik ke depan agar tepat berhenti di tengah kotak
+            local predictedNeedle = needleCenterScale + (needleVel * 0.095)
+            local errorToZone = zoneCenterScale - predictedNeedle
 
-            if zoneMovesRightOnHold then
-                setHoldInput(distanceToFish > 0)
+            if needleMovesRightOnHold then
+                setHoldInput(errorToZone > 0)
             else
-                setHoldInput(distanceToFish < 0)
+                setHoldInput(errorToZone < 0)
             end
 
             local insideZone = stateTable and stateTable.inside
-            statusText = string.format("REEL %d%% | %s | Z:%.2f->F:%.2f", math.floor(prog * 100), insideZone and "IN" or "OUT", zoneCenterScale, fishTargetScale)
+            statusText = string.format("REEL %d%% | %s | N:%.2f->Z:%.2f", math.floor(prog * 100), insideZone and "IN" or "OUT", needleCenterScale, zoneCenterScale)
         else
             setHoldInput(true)
-            statusText = string.format("REEL %d%% | Mencari UI...", math.floor(prog * 100))
+            statusText = string.format("REEL %d%% | Mencari Bar...", math.floor(prog * 100))
         end
     else
-        lastZoneScale = nil
+        lastNeedleScale = nil
         dirMismatchFrames = 0
         if isHolding then
             setHoldInput(false)
@@ -269,11 +240,11 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
         statusText = string.format("Siap (Phase: %s)", phase)
     end
 
-    -- C. Setelah tangkapan selesai -> tunggu 1.3 detik lalu mulai Perfect Charge berikutnya
+    -- C. Setelah tangkapan selesai -> tunggu 1.35 detik lalu mulai Perfect Charge berikutnya
     if wasReeling and not isReelingNow and autoCastOnEnd and not castScheduled then
         castScheduled = true
         task.spawn(function()
-            task.wait(1.3)
+            task.wait(1.35)
             if not isUnloaded and isEnabled and autoCastOnEnd then
                 startCastCycle()
             end
@@ -284,7 +255,7 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
     wasReeling = isReelingNow
 end)
 
--- 7. Panel Kontrol Mini dengan Tombol Close (X) di gethui()
+-- 7. Panel Kontrol Mini + Tuning Charge (+/-) + Close (X) di gethui()
 local function buildUI()
     local parentTarget = CoreGui
     if typeof(gethui) == "function" then
@@ -299,7 +270,7 @@ local function buildUI()
 
     local frame = Instance.new("Frame")
     frame.Name = randomId()
-    frame.Size = UDim2.new(0, 260, 0, 82)
+    frame.Size = UDim2.new(0, 265, 0, 108)
     frame.Position = UDim2.new(0.05, 0, 0.25, 0)
     frame.BackgroundColor3 = Color3.fromRGB(18, 20, 24)
     frame.BorderSizePixel = 0
@@ -310,10 +281,10 @@ local function buildUI()
 
     local toggleBtn = Instance.new("TextButton")
     toggleBtn.Name = randomId()
-    toggleBtn.Size = UDim2.new(0, 132, 0, 30)
+    toggleBtn.Size = UDim2.new(0, 136, 0, 28)
     toggleBtn.Position = UDim2.new(0, 8, 0, 8)
     toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
-    toggleBtn.Text = "ZONE CHASE: ON"
+    toggleBtn.Text = "AUTO FISH: ON"
     toggleBtn.TextColor3 = Color3.fromRGB(90, 255, 130)
     toggleBtn.Font = Enum.Font.GothamBold
     toggleBtn.TextSize = 11
@@ -322,8 +293,8 @@ local function buildUI()
 
     local castNowBtn = Instance.new("TextButton")
     castNowBtn.Name = randomId()
-    castNowBtn.Size = UDim2.new(0, 74, 0, 30)
-    castNowBtn.Position = UDim2.new(0, 145, 0, 8)
+    castNowBtn.Size = UDim2.new(0, 74, 0, 28)
+    castNowBtn.Position = UDim2.new(0, 149, 0, 8)
     castNowBtn.BackgroundColor3 = Color3.fromRGB(40, 85, 130)
     castNowBtn.Text = "CAST"
     castNowBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -334,7 +305,7 @@ local function buildUI()
 
     local closeBtn = Instance.new("TextButton")
     closeBtn.Name = randomId()
-    closeBtn.Size = UDim2.new(0, 28, 0, 30)
+    closeBtn.Size = UDim2.new(0, 28, 0, 28)
     closeBtn.Position = UDim2.new(1, -36, 0, 8)
     closeBtn.BackgroundColor3 = Color3.fromRGB(145, 45, 45)
     closeBtn.Text = "X"
@@ -344,10 +315,47 @@ local function buildUI()
     closeBtn.Parent = frame
     Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
 
+    -- Baris Tuning Waktu Charge (Agar bisa langsung dipaskan ke 100% Perfect tanpa edit kode)
+    local chargeLbl = Instance.new("TextLabel")
+    chargeLbl.Name = randomId()
+    chargeLbl.Size = UDim2.new(0, 165, 0, 24)
+    chargeLbl.Position = UDim2.new(0, 8, 0, 42)
+    chargeLbl.BackgroundTransparency = 1
+    chargeLbl.Text = string.format("Charge Time: %.2fs", chargeTargetDuration)
+    chargeLbl.TextColor3 = Color3.fromRGB(220, 225, 235)
+    chargeLbl.Font = Enum.Font.Gotham
+    chargeLbl.TextSize = 10
+    chargeLbl.TextXAlignment = Enum.TextXAlignment.Left
+    chargeLbl.Parent = frame
+
+    local minusBtn = Instance.new("TextButton")
+    minusBtn.Name = randomId()
+    minusBtn.Size = UDim2.new(0, 36, 0, 22)
+    minusBtn.Position = UDim2.new(1, -82, 0, 43)
+    minusBtn.BackgroundColor3 = Color3.fromRGB(45, 48, 56)
+    minusBtn.Text = "-0.1"
+    minusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    minusBtn.Font = Enum.Font.GothamBold
+    minusBtn.TextSize = 10
+    minusBtn.Parent = frame
+    Instance.new("UICorner", minusBtn).CornerRadius = UDim.new(0, 5)
+
+    local plusBtn = Instance.new("TextButton")
+    plusBtn.Name = randomId()
+    plusBtn.Size = UDim2.new(0, 36, 0, 22)
+    plusBtn.Position = UDim2.new(1, -42, 0, 43)
+    plusBtn.BackgroundColor3 = Color3.fromRGB(45, 48, 56)
+    plusBtn.Text = "+0.1"
+    plusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    plusBtn.Font = Enum.Font.GothamBold
+    plusBtn.TextSize = 10
+    plusBtn.Parent = frame
+    Instance.new("UICorner", plusBtn).CornerRadius = UDim.new(0, 5)
+
     local statusLbl = Instance.new("TextLabel")
     statusLbl.Name = randomId()
-    statusLbl.Size = UDim2.new(1, -16, 0, 32)
-    statusLbl.Position = UDim2.new(0, 8, 0, 44)
+    statusLbl.Size = UDim2.new(1, -16, 0, 28)
+    statusLbl.Position = UDim2.new(0, 8, 0, 72)
     statusLbl.BackgroundTransparency = 1
     statusLbl.Text = statusText
     statusLbl.TextColor3 = Color3.fromRGB(185, 195, 210)
@@ -371,10 +379,20 @@ local function buildUI()
         end
     end)
 
+    minusBtn.MouseButton1Click:Connect(function()
+        chargeTargetDuration = math.max(0.3, chargeTargetDuration - 0.1)
+        chargeLbl.Text = string.format("Charge Time: %.2fs", chargeTargetDuration)
+    end)
+
+    plusBtn.MouseButton1Click:Connect(function()
+        chargeTargetDuration = math.min(4.0, chargeTargetDuration + 0.1)
+        chargeLbl.Text = string.format("Charge Time: %.2fs", chargeTargetDuration)
+    end)
+
     toggleBtn.MouseButton1Click:Connect(function()
         isEnabled = not isEnabled
         if not isEnabled then setHoldInput(false) end
-        toggleBtn.Text = isEnabled and "ZONE CHASE: ON" or "ZONE CHASE: OFF"
+        toggleBtn.Text = isEnabled and "AUTO FISH: ON" or "AUTO FISH: OFF"
         toggleBtn.TextColor3 = isEnabled and Color3.fromRGB(90, 255, 130) or Color3.fromRGB(255, 90, 90)
     end)
 
