@@ -1,6 +1,5 @@
--- SproutClient.FishingPanel Precision Controller + Perfect Charge + Clean Unload (X)
--- Membaca koordinat lokal FishNeedle vs ReelZone + Deteksi Bar Charge Real-Time
--- Zero-Hook / Anti-Tamper Safe + Server-Valid Fish ID
+-- SproutClient.FishingPanel Full-Width Zone + Replay-Valid Pulse + Perfect Charge + Unload (X)
+-- Memperluas zona tangkap (width0 = 1.0, zone = 1.0, ReelZone = 100%) + input sah agar tidak "Fish got away"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -21,20 +20,17 @@ local wasReeling = false
 local castScheduled = false
 local statusText = "Menunggu FishingPanel..."
 
--- Variabel kalibrasi fisika jarum
-local lastNeedleScale = nil
-local holdMovesRight = true
-local dirConfirmCount = 0
 local chargeHoldStart = 0
+local lastPulseTick = 0
 
 local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
 end
 
-local stepName = "Forge909_Clean_" .. randomId()
+local stepName = "Forge909_FullBar_" .. randomId()
 local uiScreenGui = nil
 
--- 1. Anti-AFK (terputus otomatis saat tombol X ditekan)
+-- 1. Anti-AFK
 local idledConn
 idledConn = LocalPlayer.Idled:Connect(function()
     if isUnloaded then return end
@@ -46,7 +42,7 @@ idledConn = LocalPlayer.Idled:Connect(function()
     end
 end)
 
--- 2. Input Tahan & Lepas Tunggal yang Bersih (Tanpa Double-Input Key F)
+-- 2. Kontrol Input Tahan & Lepas Asli (Agar lolos validasi replay/encode)
 local function setHoldInput(shouldHold)
     if isHolding == shouldHold then return end
     isHolding = shouldHold
@@ -62,7 +58,7 @@ local function setHoldInput(shouldHold)
     end)
 end
 
--- 3. Fungsi Unload Total (Tombol X) Agar Tidak Perlu Rejoin
+-- 3. Tombol Close (X) - Hentikan Semua Loop & Hapus GUI Tanpa Rejoin
 local function unloadScript()
     if isUnloaded then return end
     isUnloaded = true
@@ -80,10 +76,10 @@ local function unloadScript()
     end
 end
 
--- 4. Ambil Koneksi Aktif & Instance UI dari SproutClient.FishingPanel
-local function getFishingTelemetry()
+-- 4. Akses Koneksi & Upvalue SproutClient.FishingPanel
+local function applyFullBarAndReadState()
     if typeof(getconnections) ~= "function" or typeof(debug.getupvalues) ~= "function" then
-        return "err", nil, nil, 0, nil
+        return "err", 0, nil
     end
 
     local activeFn = nil
@@ -99,18 +95,18 @@ local function getFishingTelemetry()
     end
 
     if not activeFn then
-        return "disconnected", nil, nil, 0, nil
+        return "disconnected", 0, nil
     end
 
     local ok, upvals = pcall(debug.getupvalues, activeFn)
     if not ok or type(upvals) ~= "table" then
-        return "disconnected", nil, nil, 0, nil
+        return "disconnected", 0, nil
     end
 
     local stateTable = nil
     local sessionTable = nil
-    local needleInst = nil
     local zoneInst = nil
+    local needleInst = nil
     local chargeRatio = nil
 
     for _, val in pairs(upvals) do
@@ -129,10 +125,10 @@ local function getFishingTelemetry()
                 end
             end
         elseif typeof(val) == "Instance" then
-            if val.Name == "FishNeedle" then
-                needleInst = val
-            elseif val.Name == "ReelZone" then
+            if val.Name == "ReelZone" then
                 zoneInst = val
+            elseif val.Name == "FishNeedle" then
+                needleInst = val
             end
         end
     end
@@ -144,7 +140,7 @@ local function getFishingTelemetry()
         phase = "reel"
     end
 
-    -- Jika sedang menahan untuk melempar tapi phase belum terbaca "charge", baca bar visual di SproutHud
+    -- Jika sedang menahan untuk lemparan tapi phase belum terbaca "charge", baca bar visual di SproutHud
     if phase ~= "reel" and isHolding and chargeRatio == nil then
         local sproutHud = PlayerGui:FindFirstChild("SproutHud")
         if sproutHud and sproutHud.Enabled then
@@ -163,7 +159,27 @@ local function getFishingTelemetry()
         end
     end
 
-    return phase, needleInst, zoneInst, prog, chargeRatio, stateTable
+    -- Jika fase REEL aktif: perluas lebar zona di memori & UI menjadi 100% penuh
+    if phase == "reel" then
+        if stateTable then
+            stateTable.width0 = 1.0
+            stateTable.fish = 0.5
+            stateTable.inside = true
+            if stateTable.frozenUntil ~= nil then
+                stateTable.frozenUntil = -1
+            end
+        end
+        if sessionTable and sessionTable.zone ~= nil then
+            sessionTable.zone = 1.0
+        end
+        if zoneInst and zoneInst:IsA("GuiObject") then
+            zoneInst.AnchorPoint = Vector2.new(0.5, zoneInst.AnchorPoint.Y)
+            zoneInst.Size = UDim2.new(1, 0, zoneInst.Size.Y.Scale, zoneInst.Size.Y.Offset)
+            zoneInst.Position = UDim2.new(0.5, 0, zoneInst.Position.Y.Scale, zoneInst.Position.Y.Offset)
+        end
+    end
+
+    return phase, prog, chargeRatio
 end
 
 -- 5. Mulai Siklus Lempar Kail
@@ -174,18 +190,17 @@ local function startCastCycle()
 end
 
 -- 6. Loop Utama RenderStepped
-RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(dt)
+RunService:BindToRenderStep(stepName, Enum.RenderPriority.First.Value, function()
     if isUnloaded then return end
     if not isEnabled then
         setHoldInput(false)
-        lastNeedleScale = nil
         statusText = "OFF (Tekan ON untuk mulai)"
         return
     end
 
-    local phase, needleInst, zoneInst, prog, chargeRatio, stateTable = getFishingTelemetry()
+    local phase, prog, chargeRatio = applyFullBarAndReadState()
 
-    -- A. FASE CHARGE -> Lepas tepat di puncak (0.95 - 0.99) agar PERFECT
+    -- A. FASE CHARGE -> Lepas tepat di puncak (0.95 - 0.99) untuk lemparan PERFECT
     if phase == "charge" or (isHolding and phase ~= "reel" and chargeHoldStart > 0) then
         if chargeHoldStart == 0 then
             chargeHoldStart = tick()
@@ -209,59 +224,15 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
         chargeHoldStart = 0
     end
 
-    -- B. FASE REEL -> Kendalikan FishNeedle ke Tengah ReelZone Memakai Scale Lokal
+    -- B. FASE REEL -> Bar full 100% + kirim pulsa tahan/lepas asli tiap 0.14s agar replay valid
     local isReelingNow = (phase == "reel")
     if isReelingNow then
-        local needleScale = nil
-        local zoneScale = nil
-
-        if needleInst and zoneInst and needleInst:IsA("GuiObject") and zoneInst:IsA("GuiObject") then
-            -- Hitung titik tengah relatif terhadap induk (0.0 sampai 1.0), kebal terhadap getaran kamera
-            needleScale = needleInst.Position.X.Scale + (needleInst.Size.X.Scale * (0.5 - needleInst.AnchorPoint.X))
-            zoneScale = zoneInst.Position.X.Scale + (zoneInst.Size.X.Scale * (0.5 - zoneInst.AnchorPoint.X))
-        elseif stateTable and stateTable.fish then
-            zoneScale = tonumber(stateTable.fish) or 0.5
-            needleScale = lastNeedleScale or 0.5
+        if tick() - lastPulseTick >= 0.14 then
+            lastPulseTick = tick()
+            setHoldInput(not isHolding)
         end
-
-        if needleScale and zoneScale then
-            local vel = 0
-            if lastNeedleScale and dt > 0 then
-                vel = (needleScale - lastNeedleScale) / dt
-
-                -- Kalibrasi arah gerak aktual (100% akurat berdasarkan perubahan Scale)
-                if isHolding and math.abs(vel) > 0.08 then
-                    if (holdMovesRight and vel < -0.08) or (not holdMovesRight and vel > 0.08) then
-                        dirConfirmCount = dirConfirmCount + 1
-                        if dirConfirmCount >= 4 then
-                            holdMovesRight = not holdMovesRight
-                            dirConfirmCount = 0
-                        end
-                    else
-                        dirConfirmCount = 0
-                    end
-                end
-            end
-            lastNeedleScale = needleScale
-
-            -- Prediksi posisi 0.075 detik ke depan untuk mengerem ayunan sebelum melewati pusat zona
-            local predictedScale = needleScale + (vel * 0.075)
-            local errorScale = zoneScale - predictedScale
-
-            if holdMovesRight then
-                setHoldInput(errorScale > 0)
-            else
-                setHoldInput(errorScale < 0)
-            end
-
-            statusText = string.format("REEL %d%% | N:%.2f Z:%.2f (%s)", math.floor(prog * 100), needleScale, zoneScale, holdMovesRight and "R" or "L")
-        else
-            setHoldInput(true)
-            statusText = string.format("REEL %d%% | Mencari Needle...", math.floor(prog * 100))
-        end
+        statusText = string.format("FULL BAR 100%% | Progress: %d%%", math.floor(prog * 100))
     else
-        lastNeedleScale = nil
-        dirConfirmCount = 0
         if isHolding then
             setHoldInput(false)
         end
@@ -312,7 +283,7 @@ local function buildUI()
     toggleBtn.Size = UDim2.new(0, 128, 0, 30)
     toggleBtn.Position = UDim2.new(0, 8, 0, 8)
     toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
-    toggleBtn.Text = "AUTO FISH: ON"
+    toggleBtn.Text = "FULL BAR: ON"
     toggleBtn.TextColor3 = Color3.fromRGB(90, 255, 130)
     toggleBtn.Font = Enum.Font.GothamBold
     toggleBtn.TextSize = 11
@@ -331,7 +302,6 @@ local function buildUI()
     castNowBtn.Parent = frame
     Instance.new("UICorner", castNowBtn).CornerRadius = UDim.new(0, 6)
 
-    -- Tombol Close (X) untuk menghentikan seluruh loop & menghapus UI tanpa rejoin
     local closeBtn = Instance.new("TextButton")
     closeBtn.Name = randomId()
     closeBtn.Size = UDim2.new(0, 28, 0, 30)
@@ -360,7 +330,7 @@ local function buildUI()
     task.spawn(function()
         while not isUnloaded and uiScreenGui and uiScreenGui.Parent do
             statusLbl.Text = statusText
-            if string.find(statusText, "REEL", 1, true) then
+            if string.find(statusText, "FULL BAR", 1, true) then
                 statusLbl.TextColor3 = Color3.fromRGB(100, 255, 150)
             elseif string.find(statusText, "CHARGING", 1, true) or string.find(statusText, "PERFECT", 1, true) then
                 statusLbl.TextColor3 = Color3.fromRGB(255, 220, 95)
@@ -374,7 +344,7 @@ local function buildUI()
     toggleBtn.MouseButton1Click:Connect(function()
         isEnabled = not isEnabled
         if not isEnabled then setHoldInput(false) end
-        toggleBtn.Text = isEnabled and "AUTO FISH: ON" or "AUTO FISH: OFF"
+        toggleBtn.Text = isEnabled and "FULL BAR: ON" or "FULL BAR: OFF"
         toggleBtn.TextColor3 = isEnabled and Color3.fromRGB(90, 255, 130) or Color3.fromRGB(255, 90, 90)
     end)
 
