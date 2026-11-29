@@ -1,6 +1,6 @@
--- FishingPanel Needle-Follow-Box + Auto-Perfect Charge + 1x Auto-Cast
+-- FishingPanel Replay-Valid Controller (Read-Only Telemetry + Human-Like Input Simulation)
 -- Target: Players.<User>.PlayerScripts.SproutClient.FishingPanel
--- Jarum mengikuti kotak (kotak bebas bergerak) + Perfect Cast + ID Ikan Valid
+-- Mengisi rekaman input (replay/encode) secara sah agar tidak muncul "Fish got away"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -15,10 +15,15 @@ local Camera = workspace.CurrentCamera
 
 local isEnabled = true
 local autoCastOnEnd = true
+local isHolding = false
 local wasReeling = false
 local tapScheduled = false
-local isChargingHold = false
 local statusText = "Menunggu FishingPanel..."
+
+-- Kalibrasi arah gerak otomatis
+local lastNeedleVal = nil
+local holdMovesRight = true
+local wrongDirFrames = 0
 
 local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
@@ -34,69 +39,54 @@ LocalPlayer.Idled:Connect(function()
     end
 end)
 
--- 2. Kontrol Tahan/Lepas Layar untuk Charge & Auto-Cast
-local function setScreenHold(state)
-    if isChargingHold == state then return end
-    isChargingHold = state
+-- 2. Kirim Input Mouse & Touch Asli agar Tercatat Sah di Sistem Replay FishingPanel
+local function setScreenHold(shouldHold)
+    if isHolding == shouldHold then return end
+    isHolding = shouldHold
 
     local vp = Camera.ViewportSize
     local cx, cy = vp.X * 0.5, vp.Y * 0.65
 
     pcall(function()
-        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, state, game, 0)
+        VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, shouldHold, game, 0)
     end)
     pcall(function()
-        VirtualInputManager:SendTouchEvent(1, state and 0 or 2, cx, cy)
+        VirtualInputManager:SendTouchEvent(1, shouldHold and 0 or 2, cx, cy)
     end)
 end
 
-local function startChargeCast()
-    setScreenHold(true)
-    -- Pengaman: lepas otomatis setelah 1.35 detik jika deteksi phase charge tidak terbaca
-    task.delay(1.35, function()
-        if isChargingHold then
-            setScreenHold(false)
-        end
-    end)
-end
-
--- 3. Sinkronisasi Jarum ke Posisi Kotak + Auto-Perfect Charge di SproutClient.FishingPanel
-local function updateFishingPanel()
-    if typeof(getconnections) ~= "function" or typeof(debug.getupvalues) ~= "function" then
-        statusText = "Executor tidak support debug.getupvalues"
-        return false
-    end
-
-    local activeFn = nil
-    for _, sig in ipairs({ RunService.RenderStepped, RunService.Heartbeat }) do
-        for _, conn in ipairs(getconnections(sig)) do
-            local fn = conn.Function
-            if fn and conn.Enabled and not isexecutorclosure(fn) then
-                local info = debug.getinfo(fn)
-                if info and info.source and string.find(info.source, "FishingPanel", 1, true) then
-                    activeFn = fn
-                    break
-                end
+-- 3. Cari Fungsi RenderStepped Milik SproutClient.FishingPanel
+local function getActiveFishingFn()
+    if typeof(getconnections) ~= "function" then return nil end
+    for _, conn in ipairs(getconnections(RunService.RenderStepped)) do
+        local fn = conn.Function
+        if fn and conn.Enabled and not isexecutorclosure(fn) then
+            local info = debug.getinfo(fn)
+            if info and info.source and string.find(info.source, "FishingPanel", 1, true) then
+                return fn
             end
         end
-        if activeFn then break end
     end
+    return nil
+end
 
-    if not activeFn then
-        statusText = "Menunggu koneksi FishingPanel..."
+-- 4. Proses Telemetri Read-Only (Tanpa Mengubah Upvalue Memori)
+local function processFishingStep(dt)
+    local fn = getActiveFishingFn()
+    if not fn or typeof(debug.getupvalues) ~= "function" then
+        statusText = "Menunggu FishingPanel..."
         return false
     end
 
-    local ok, upvals = pcall(debug.getupvalues, activeFn)
+    local ok, upvals = pcall(debug.getupvalues, fn)
     if not ok or type(upvals) ~= "table" then
-        statusText = "Gagal membaca upvalues"
         return false
     end
 
     local stateTable = nil
     local sessionTable = nil
-    local needleIndex = nil
-    local chargeVal = nil
+    local needlePos = nil
+    local chargeProgress = nil
 
     for idx, val in pairs(upvals) do
         if type(val) == "table" then
@@ -105,30 +95,27 @@ local function updateFishingPanel()
             elseif val.phase ~= nil then
                 sessionTable = val
             end
-            -- Cek jika nilai charge tersimpan di dalam salah satu tabel
             for k, tv in pairs(val) do
                 if type(k) == "string" and type(tv) == "number" then
                     local kl = string.lower(k)
                     if string.find(kl, "charge", 1, true) or string.find(kl, "power", 1, true) then
-                        chargeVal = tv
+                        chargeProgress = tv
                     end
                 end
             end
-        elseif type(val) == "number" and val > 0 and val < 1 then
-            if idx == 13 or needleIndex == nil then
-                needleIndex = idx
-            end
+        elseif idx == 13 and type(val) == "number" then
+            needlePos = val
         end
     end
 
     local phaseStr = sessionTable and tostring(sessionTable.phase) or "idle"
 
-    -- A. Fase CHARGE -> Lepas tepat di puncak (0.96 - 1.0) untuk lemparan PERFECT
+    -- A. Fase CHARGE -> Tahan sampai >= 0.96 lalu lepas untuk lemparan PERFECT
     if phaseStr == "charge" then
-        local curCharge = chargeVal or (needleIndex and upvals[needleIndex]) or 0
+        local curCharge = chargeProgress or needlePos or 0
         if curCharge >= 0.96 then
             setScreenHold(false)
-            statusText = string.format("PERFECT RELEASE! (%.2f)", curCharge)
+            statusText = string.format("PERFECT CAST! (%.2f)", curCharge)
         else
             setScreenHold(true)
             statusText = string.format("CHARGING: %d%%", math.floor(curCharge * 100))
@@ -136,7 +123,7 @@ local function updateFishingPanel()
         return false
     end
 
-    -- B. Fase REEL -> Kotak (stateTable.fish) dibiarkan bergerak normal, jarum ditempelkan ke posisi kotak
+    -- B. Fase REEL -> Kendalikan jarum (upvals[13]) menuju target kotak (stateTable.fish) via input asli
     local isReel = (phaseStr == "reel")
     local fInput = PlayerGui:FindFirstChild("FishingInput") or PlayerGui:FindFirstChild("fishinginput")
     if fInput and fInput:IsA("ScreenGui") and fInput.Enabled then
@@ -144,48 +131,90 @@ local function updateFishingPanel()
     end
 
     if isReel and stateTable then
-        -- Pastikan tahanan charge sudah dilepas
-        if isChargingHold then
-            setScreenHold(false)
+        local targetBox = tonumber(stateTable.fish) or 0.5
+        local curNeedle = tonumber(needlePos)
+
+        -- Cadangan jika upvalue jarum bergeser dari indeks 13: baca posisi UI FishNeedle
+        if not curNeedle then
+            local sproutHud = PlayerGui:FindFirstChild("SproutHud")
+            local needleGui = sproutHud and sproutHud:FindFirstChild("FishNeedle", true)
+            if needleGui and needleGui:IsA("GuiObject") then
+                curNeedle = needleGui.Position.X.Scale
+            else
+                curNeedle = 0.5
+            end
         end
 
-        local boxCenter = tonumber(stateTable.fish) or 0.5
-        if stateTable.frozenUntil ~= nil then
-            stateTable.frozenUntil = -1
-        end
+        local vel = 0
+        if lastNeedleVal and dt > 0 then
+            vel = (curNeedle - lastNeedleVal) / dt
 
-        -- Tempelkan posisi jarum (Upvalue 13) mengikuti posisi kotak (boxCenter) secara real-time
-        if needleIndex and typeof(debug.setupvalue) == "function" then
-            pcall(debug.setupvalue, activeFn, needleIndex, boxCenter)
+            -- Auto-kalibrasi arah gerak (Hold menaikkan atau menurunkan posisi jarum)
+            if isHolding and math.abs(vel) > 0.05 then
+                if (holdMovesRight and vel < -0.05) or (not holdMovesRight and vel > 0.05) then
+                    wrongDirFrames = wrongDirFrames + 1
+                    if wrongDirFrames >= 5 then
+                        holdMovesRight = not holdMovesRight
+                        wrongDirFrames = 0
+                    end
+                else
+                    wrongDirFrames = 0
+                end
+            end
+        end
+        lastNeedleVal = curNeedle
+
+        -- Prediksi 0.055 detik ke depan untuk meredam ayunan jarum
+        local predicted = curNeedle + (vel * 0.055)
+        local diff = targetBox - predicted
+
+        if holdMovesRight then
+            setScreenHold(diff > 0)
+        else
+            setScreenHold(diff < 0)
         end
 
         local progPct = math.floor((tonumber(stateTable.progress) or 0) * 100)
-        statusText = string.format("REEL | Box:%.2f | Prog:%d%%", boxCenter, progPct)
+        statusText = string.format("REEL %d%% | N:%.2f -> B:%.2f", progPct, curNeedle, targetBox)
         return true
     end
 
+    lastNeedleVal = nil
+    wrongDirFrames = 0
+    if isHolding then
+        setScreenHold(false)
+    end
     statusText = string.format("Siap (Phase: %s)", phaseStr)
     return false
 end
 
--- 4. Loop Prioritas Pertama (Sebelum RenderStepped FishingPanel Baris 316 Dieksekusi)
-local stepName = "Forge909_NeedleFollow_" .. randomId()
-RunService:BindToRenderStep(stepName, Enum.RenderPriority.First.Value, function()
+-- 5. Mulai Lemparan Baru Setelah Minigame Selesai
+local function triggerNextCast()
+    setScreenHold(true)
+    task.delay(1.35, function()
+        if isHolding then
+            setScreenHold(false)
+        end
+    end)
+end
+
+-- 6. Loop Utama RenderStepped
+local stepName = "Forge909_ValidReplay_" .. randomId()
+RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(dt)
     if not isEnabled then
         setScreenHold(false)
         statusText = "OFF"
         return
     end
 
-    local isReelingNow = updateFishingPanel()
+    local isReelingNow = processFishingStep(dt)
 
-    -- Tepat setelah fase reel berakhir (true -> false): mulai tahan charge untuk lemparan berikutnya
     if wasReeling and not isReelingNow and autoCastOnEnd and not tapScheduled then
         tapScheduled = true
         task.spawn(function()
-            task.wait(1.1)
+            task.wait(1.2)
             if isEnabled and autoCastOnEnd then
-                startChargeCast()
+                triggerNextCast()
             end
             tapScheduled = false
         end)
@@ -194,7 +223,7 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.First.Value, function(
     wasReeling = isReelingNow
 end)
 
--- 5. Panel Kontrol Mini (Tersembunyi di gethui)
+-- 7. Panel Kontrol Mini (gethui)
 local function buildUI()
     local parentTarget = CoreGui
     if typeof(gethui) == "function" then
@@ -209,7 +238,7 @@ local function buildUI()
 
     local frame = Instance.new("Frame")
     frame.Name = randomId()
-    frame.Size = UDim2.new(0, 240, 0, 74)
+    frame.Size = UDim2.new(0, 245, 0, 74)
     frame.Position = UDim2.new(0.05, 0, 0.25, 0)
     frame.BackgroundColor3 = Color3.fromRGB(18, 20, 24)
     frame.BorderSizePixel = 0
@@ -223,10 +252,10 @@ local function buildUI()
     toggleBtn.Size = UDim2.new(1, -16, 0, 32)
     toggleBtn.Position = UDim2.new(0, 8, 0, 8)
     toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
-    toggleBtn.Text = "NEEDLE LOCK + PERFECT: ON"
+    toggleBtn.Text = "VALID AUTO FISH: ON"
     toggleBtn.TextColor3 = Color3.fromRGB(90, 255, 130)
     toggleBtn.Font = Enum.Font.GothamBold
-    toggleBtn.TextSize = 10
+    toggleBtn.TextSize = 11
     toggleBtn.Parent = frame
     Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
 
@@ -258,7 +287,7 @@ local function buildUI()
     toggleBtn.MouseButton1Click:Connect(function()
         isEnabled = not isEnabled
         if not isEnabled then setScreenHold(false) end
-        toggleBtn.Text = isEnabled and "NEEDLE LOCK + PERFECT: ON" or "NEEDLE LOCK + PERFECT: OFF"
+        toggleBtn.Text = isEnabled and "VALID AUTO FISH: ON" or "VALID AUTO FISH: OFF"
         toggleBtn.TextColor3 = isEnabled and Color3.fromRGB(90, 255, 130) or Color3.fromRGB(255, 90, 90)
     end)
 end
