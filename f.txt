@@ -1,5 +1,5 @@
--- SproutClient.FishingPanel Precision Needle-to-Zone Controller + Full Perfect Cast + Unload (X)
--- Fisika Asli: Hold menggerakkan FishNeedle (Jarum) ke kanan, ReelZone (Kotak) adalah target!
+-- SproutClient.FishingPanel Smooth-Damped Needle Lock + Auto Perfect Cast + Unload (X)
+-- Auto Perfect Cast (1.68s) + Kontroler Jarum Teredam (Zero-Bounce / Tidak Acak)
 -- Zero Memory Tampering (100% Lolos Validasi Server & Bisa Dijual)
 
 local Players = game:GetService("Players")
@@ -21,12 +21,13 @@ local wasReeling = false
 local castScheduled = false
 local statusText = "Menunggu FishingPanel..."
 
--- Pengaturan Durasi Charge untuk Perfect Cast (detik) - bisa diubah lewat tombol +/- di UI
+-- Durasi Charge Perfect Cast (Sudah teruji pas)
 local chargeTargetDuration = 1.68
 local chargeHoldStart = 0
 
--- Pelacak fisika jarum (FishNeedle)
-local lastNeedleScale = nil
+-- Variabel fisika jarum teredam
+local lastNeedleVal = nil
+local smoothedVel = 0
 local needleMovesRightOnHold = true
 local dirMismatchFrames = 0
 
@@ -34,7 +35,7 @@ local function randomId()
     return string.gsub(HttpService:GenerateGUID(false), "-", "")
 end
 
-local stepName = "Forge909_TrueNeedle_" .. randomId()
+local stepName = "Forge909_SmoothNeedle_" .. randomId()
 local uiScreenGui = nil
 
 -- 1. Anti-AFK
@@ -49,7 +50,7 @@ idledConn = LocalPlayer.Idled:Connect(function()
     end
 end)
 
--- 2. Input Tahan & Lepas Tunggal (MouseButton1 murni tanpa bentrok TouchEvent)
+-- 2. Input Tahan & Lepas Tunggal yang Bersih
 local function setHoldInput(shouldHold)
     if isHolding == shouldHold then return end
     isHolding = shouldHold
@@ -111,8 +112,9 @@ local function readCleanTelemetry()
     local sessionTable = nil
     local zoneInst = nil
     local needleInst = nil
+    local upvalNeedleNum = nil
 
-    for _, val in pairs(upvals) do
+    for idx, val in pairs(upvals) do
         if type(val) == "table" then
             if val.fish ~= nil and val.progress ~= nil then
                 stateTable = val
@@ -125,6 +127,8 @@ local function readCleanTelemetry()
             elseif val.Name == "FishNeedle" then
                 needleInst = val
             end
+        elseif idx == 13 and type(val) == "number" and val >= 0 and val <= 1 then
+            upvalNeedleNum = val
         end
     end
 
@@ -135,7 +139,7 @@ local function readCleanTelemetry()
         phase = "reel"
     end
 
-    return phase, needleInst, zoneInst, prog, stateTable
+    return phase, needleInst, zoneInst, prog, stateTable, upvalNeedleNum
 end
 
 -- 5. Mulai Siklus Lempar Kail
@@ -145,19 +149,20 @@ local function startCastCycle()
     setHoldInput(true)
 end
 
--- 6. Loop Utama RenderStepped (FishNeedle Mengejar ReelZone)
+-- 6. Loop Utama RenderStepped (Smooth-Damped Control)
 RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(dt)
     if isUnloaded then return end
     if not isEnabled then
         setHoldInput(false)
-        lastNeedleScale = nil
+        lastNeedleVal = nil
+        smoothedVel = 0
         statusText = "OFF"
         return
     end
 
-    local phase, needleInst, zoneInst, prog, stateTable = readCleanTelemetry()
+    local phase, needleInst, zoneInst, prog, stateTable, upvalNeedleNum = readCleanTelemetry()
 
-    -- A. FASE CHARGE -> Tahan penuh sesuai chargeTargetDuration (1.68s) agar PERFECT
+    -- A. FASE CHARGE -> Auto Perfect Cast (1.68s)
     if phase == "charge" or (isHolding and phase ~= "reel" and chargeHoldStart > 0) then
         if chargeHoldStart == 0 then
             chargeHoldStart = tick()
@@ -180,29 +185,36 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
         chargeHoldStart = 0
     end
 
-    -- B. FASE REEL -> Kendalikan FishNeedle (Jarum) agar menempel di tengah ReelZone (Kotak)
+    -- B. FASE REEL -> Kendalikan Jarum dengan Redaman Kecepatan & Deadzone Tengah Kotak
     local isReelingNow = (phase == "reel")
     if isReelingNow then
-        local needleCenterScale = nil
-        local zoneCenterScale = nil
+        local needlePos = nil
+        local zonePos = nil
+        local zoneHalfWidth = 0.14
 
         if needleInst and zoneInst and needleInst:IsA("GuiObject") and zoneInst:IsA("GuiObject") then
-            needleCenterScale = needleInst.Position.X.Scale + (needleInst.Size.X.Scale * (0.5 - needleInst.AnchorPoint.X))
-            zoneCenterScale = zoneInst.Position.X.Scale + (zoneInst.Size.X.Scale * (0.5 - zoneInst.AnchorPoint.X))
+            needlePos = needleInst.Position.X.Scale + (needleInst.Size.X.Scale * (0.5 - needleInst.AnchorPoint.X))
+            zonePos = zoneInst.Position.X.Scale + (zoneInst.Size.X.Scale * (0.5 - zoneInst.AnchorPoint.X))
+            if zoneInst.Size.X.Scale > 0.05 then
+                zoneHalfWidth = zoneInst.Size.X.Scale * 0.5
+            end
         elseif stateTable and stateTable.fish then
-            zoneCenterScale = tonumber(stateTable.fish) or 0.5
-            needleCenterScale = lastNeedleScale or 0.5
+            zonePos = tonumber(stateTable.fish) or 0.5
+            needlePos = upvalNeedleNum or lastNeedleVal or 0.5
+            if stateTable.width0 then
+                zoneHalfWidth = tonumber(stateTable.width0) * 0.5
+            end
         end
 
-        if needleCenterScale and zoneCenterScale then
-            -- Hitung kecepatan aktual JARUM (FishNeedle)
-            local needleVel = 0
-            if lastNeedleScale and dt > 0 then
-                needleVel = (needleCenterScale - lastNeedleScale) / dt
+        if needlePos and zonePos then
+            -- Hitung kecepatan yang dihaluskan (Low-pass filter agar tidak kaget saat ganti frame)
+            if lastNeedleVal and dt > 0 then
+                local rawVel = (needlePos - lastNeedleVal) / dt
+                smoothedVel = (smoothedVel * 0.55) + (rawVel * 0.45)
 
-                -- Kalibrasi otomatis arah gerak jarum saat ditahan
-                if isHolding and math.abs(needleVel) > 0.08 then
-                    if (needleMovesRightOnHold and needleVel < -0.08) or (not needleMovesRightOnHold and needleVel > 0.08) then
+                -- Kalibrasi arah gerak jarum saat ditahan
+                if isHolding and math.abs(rawVel) > 0.08 then
+                    if (needleMovesRightOnHold and rawVel < -0.08) or (not needleMovesRightOnHold and rawVel > 0.08) then
                         dirMismatchFrames = dirMismatchFrames + 1
                         if dirMismatchFrames >= 4 then
                             needleMovesRightOnHold = not needleMovesRightOnHold
@@ -213,26 +225,30 @@ RunService:BindToRenderStep(stepName, Enum.RenderPriority.Last.Value, function(d
                     end
                 end
             end
-            lastNeedleScale = needleCenterScale
+            lastNeedleVal = needlePos
 
-            -- Prediksi posisi jarum 0.095 detik ke depan agar tepat berhenti di tengah kotak
-            local predictedNeedle = needleCenterScale + (needleVel * 0.095)
-            local errorToZone = zoneCenterScale - predictedNeedle
+            -- Prediksi posisi singkat (0.045s) + Deadzone (25% dari setengah lebar kotak) agar tidak memantul liar
+            local predictedPos = needlePos + (smoothedVel * 0.045)
+            local distToCenter = zonePos - predictedPos
+            local deadzone = zoneHalfWidth * 0.25
 
-            if needleMovesRightOnHold then
-                setHoldInput(errorToZone > 0)
-            else
-                setHoldInput(errorToZone < 0)
+            if math.abs(distToCenter) > deadzone then
+                if needleMovesRightOnHold then
+                    setHoldInput(distToCenter > 0)
+                else
+                    setHoldInput(distToCenter < 0)
+                end
             end
 
             local insideZone = stateTable and stateTable.inside
-            statusText = string.format("REEL %d%% | %s | N:%.2f->Z:%.2f", math.floor(prog * 100), insideZone and "IN" or "OUT", needleCenterScale, zoneCenterScale)
+            statusText = string.format("REEL %d%% | %s | N:%.2f Z:%.2f", math.floor(prog * 100), insideZone and "IN" or "OUT", needlePos, zonePos)
         else
             setHoldInput(true)
             statusText = string.format("REEL %d%% | Mencari Bar...", math.floor(prog * 100))
         end
     else
-        lastNeedleScale = nil
+        lastNeedleVal = nil
+        smoothedVel = 0
         dirMismatchFrames = 0
         if isHolding then
             setHoldInput(false)
@@ -315,7 +331,6 @@ local function buildUI()
     closeBtn.Parent = frame
     Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
 
-    -- Baris Tuning Waktu Charge (Agar bisa langsung dipaskan ke 100% Perfect tanpa edit kode)
     local chargeLbl = Instance.new("TextLabel")
     chargeLbl.Name = randomId()
     chargeLbl.Size = UDim2.new(0, 165, 0, 24)
